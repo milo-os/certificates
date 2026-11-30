@@ -40,7 +40,7 @@ import (
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	certificatesv1alpha1 "go.miloapis.com/certificates/api/v1alpha1"
-	"go.miloapis.com/certificates/internal/managedconnect"
+	"go.miloapis.com/certificates/internal/managedissuance"
 	"go.miloapis.com/certificates/internal/validation"
 )
 
@@ -79,7 +79,7 @@ var knownConditions = []string{
 // ProjectNamespaces or else in CertificateNamespace. The issued key pair stays
 // on the cert-manager cluster and is never written to a project.
 type TLSCertificateReconciler struct {
-	ManagedConnect       *managedconnect.Authorizer
+	ManagedIssuance      *managedissuance.Authorizer
 	CertificateNamespace string
 	// ProjectNamespaces gives a project its own namespace for its Certificates,
 	// issued key pairs and anchors. Delegation anchors stay in
@@ -217,9 +217,9 @@ func (r *TLSCertificateReconciler) computeStatus(
 	}
 
 	issuer, reason, msg := r.issuerFor(tc, mode)
-	if tc.Spec.ManagedAuthorization != nil {
+	if tc.Spec.ManagedWriterUID != "" {
 		result.RequeueAfter = r.delegationRecheckInterval()
-		if err := r.ManagedConnect.Verify(ctx, tc, string(clusterName), true); err != nil {
+		if err := r.ManagedIssuance.Verify(ctx, tc, string(clusterName), true); err != nil {
 			issuer, reason, msg = "", "ManagedAuthorizationDenied", err.Error()
 		} else {
 			issuer, reason, msg = r.issuerForSuffixes(tc, mode, []string{r.DNS01DelegationZone})
@@ -330,8 +330,8 @@ func (r *TLSCertificateReconciler) computeStatus(
 
 func (r *TLSCertificateReconciler) issuerFor(tc *certificatesv1alpha1.TLSCertificate, mode certificatesv1alpha1.ChallengeType) (string, string, string) {
 	denied := r.deniedSuffixes()
-	if r.ManagedConnect != nil {
-		denied = append(slices.Clone(denied), r.ManagedConnect.DomainSuffix)
+	if r.ManagedIssuance != nil {
+		denied = append(slices.Clone(denied), r.ManagedIssuance.DomainSuffix)
 	}
 	return r.issuerForSuffixes(tc, mode, denied)
 }

@@ -481,21 +481,21 @@ var _ = Describe("TLSCertificate reconciler", func() {
 		Eventually(get(recreated)).Should(HaveField("Status.DelegationTarget", And(Not(BeEmpty()), Not(Equal(before)))))
 	})
 
-	It("keeps the managed reservation capability immutable, including presence", func() {
+	It("keeps the managed writer UID immutable, including presence", func() {
 		tc := newTLSCertificate(ns, "managed-immutable", certificatesv1alpha1.IssuanceModeDNS01, "opaque.connect.datum.net")
-		tc.Spec.ManagedAuthorization = &certificatesv1alpha1.ManagedAuthorization{ReservationName: "endpoint", ReservationUID: "reservation-uid"}
+		tc.Spec.ManagedWriterUID = "writer-uid"
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		Eventually(get(tc)).Should(hasCondition(certificatesv1alpha1.ConditionAccepted, metav1.ConditionFalse, "ManagedAuthorizationDenied"))
-		for _, ref := range []*certificatesv1alpha1.ManagedAuthorization{nil, {ReservationName: "other", ReservationUID: "reservation-uid"}, {ReservationName: "endpoint", ReservationUID: "other"}} {
+		for _, ref := range []string{"", "other"} {
 			current := get(tc)(Default)
-			current.Spec.ManagedAuthorization = ref
+			current.Spec.ManagedWriterUID = ref
 			Expect(apierrors.IsInvalid(k8sClient.Update(ctx, current))).To(BeTrue())
 		}
 		ordinary := newTLSCertificate(ns, "ordinary-immutable", certificatesv1alpha1.IssuanceModeDNS01, "ordinary.example.com")
 		Expect(k8sClient.Create(ctx, ordinary)).To(Succeed())
 		Eventually(func(g Gomega) {
 			current := get(ordinary)(g)
-			current.Spec.ManagedAuthorization = tc.Spec.ManagedAuthorization
+			current.Spec.ManagedWriterUID = tc.Spec.ManagedWriterUID
 			err := k8sClient.Update(ctx, current)
 			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected immutable capability rejection, got %v", err)
 		}).Should(Succeed())

@@ -9,24 +9,25 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
-	"reflect"
+
 	"testing"
 	"time"
 
 	acmev1 "github.com/cert-manager/cert-manager/pkg/apis/acme/v1"
 	cmv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	authz "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	certificates "go.miloapis.com/certificates/api/v1alpha1"
-	"go.miloapis.com/certificates/internal/managedconnect"
+	"go.miloapis.com/certificates/internal/managedissuance"
 )
 
 func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
@@ -37,30 +38,26 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	}
 	serviceClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 	projectClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "connect", UID: "namespace-uid"}}).Build()
-	endpoint := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "connect.datumapis.com/v1alpha1", "kind": "ConnectEndpoint",
-		"metadata": map[string]interface{}{"name": "endpoint", "namespace": "connect", "uid": "reservation-uid"},
-		"spec":     map[string]interface{}{"customerProjectUID": "customer", "gatewayUID": "gateway", "metro": "dfw", "hostname": "opaque.connect.datum.net", "lifecycle": "Active"},
-		"status":   map[string]interface{}{"certificateRef": map[string]interface{}{"name": "endpoint"}},
-	}}
 	unavailable := false
-	reservationClient := fake.NewClientBuilder().WithObjects(endpoint).WithInterceptorFuncs(interceptor.Funcs{
-		Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+	writerAllowed := false
+	reviewClient := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 			if unavailable {
-				return errors.New("private transport failure")
+				return errors.New("unavailable")
 			}
-			return delegate.Get(ctx, key, object, opts...)
+			obj.(*authz.LocalSubjectAccessReview).Status.Allowed = writerAllowed
+			return nil
 		},
 	}).Build()
 	tc := &certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "connect", UID: "certificate-uid"},
-		Spec: certificates.TLSCertificateSpec{DNSNames: []certificates.DNSName{"opaque.connect.datum.net"}, Issuance: certificates.IssuanceModeDNS01, ManagedAuthorization: &certificates.ManagedAuthorization{ReservationName: "endpoint", ReservationUID: "reservation-uid"}},
+		Spec: certificates.TLSCertificateSpec{DNSNames: []certificates.DNSName{"opaque.connect.datum.net"}, Issuance: certificates.IssuanceModeDNS01, ManagedWriterUID: "writer-uid"},
 	}
 	resolver := &fakeResolver{records: map[string]string{}, transient: map[string]bool{}}
 	reconciler := &TLSCertificateReconciler{
 		mgr:                  localOnlyManager{local: clientOnlyManager{client: serviceClient}},
 		CertificateNamespace: "certificates-system", DNS01ClusterIssuer: "dns01", DNS01DelegationZone: "acme.example.net",
 		DeniedDomainSuffixes: []string{"datum.net"}, Resolver: resolver,
-		ManagedConnect: &managedconnect.Authorizer{Reader: reservationClient, ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.datum.net"},
+		ManagedIssuance: &managedissuance.Authorizer{Reviews: reviewClient, WriterIdentities: []string{"writer"}, WriterUID: "writer-uid", DelegationZone: "acme.example.net", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.datum.net"},
 	}
 	name := certificates.StoredSecretName(tc.UID)
 	reconcile := func() {
@@ -84,12 +81,7 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	}
 	reconcile()
 	assertSuspended()
-	if err := unstructured.SetNestedField(endpoint.Object, string(tc.UID), "status", "certificateRef", "uid"); err != nil {
-		t.Fatal(err)
-	}
-	if err := reservationClient.Update(ctx, endpoint); err != nil {
-		t.Fatal(err)
-	}
+	writerAllowed = true
 	reconcile()
 	if len(tc.Status.RequiredDNSRecords) != 1 {
 		t.Fatalf("no exact delegation CNAME: %+v", tc.Status)
@@ -118,53 +110,13 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	if err := serviceClient.Get(ctx, client.ObjectKey{Namespace: reconciler.CertificateNamespace, Name: name}, stored); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("network binding churn preserves shared gateway certificate", func(t *testing.T) {
-		for _, field := range [][]string{{"spec", "networkUID"}, {"spec", "assignment", "vpcRef"}} {
-			if _, found, err := unstructured.NestedFieldNoCopy(endpoint.Object, field...); err != nil || found {
-				t.Fatalf("reservation must be network-independent: %v", field)
-			}
-		}
-		if ready := condition(tc, certificates.ConditionReady); ready == nil || ready.Status != metav1.ConditionTrue || tc.Status.CertificateRevision == "" {
-			t.Fatal("expected a valid issued shared certificate")
-		}
-		beforeCertificate, beforeSecret := issued.DeepCopy(), stored.DeepCopy()
-		beforeRequest := tc.DeepCopy()
-		customerClient := fake.NewClientBuilder().Build()
-		binding := func(name, uid string) *unstructured.Unstructured {
-			object := &unstructured.Unstructured{}
-			object.SetAPIVersion("connect.datumapis.com/v1alpha1")
-			object.SetKind("ConnectNetworkBinding")
-			object.SetNamespace("customer")
-			object.SetName(name)
-			object.SetUID(types.UID(uid))
-			return object
-		}
-		first, second := binding("first-network", "binding-first"), binding("second-network", "binding-second")
-		for _, change := range []func() error{
-			func() error { return customerClient.Create(ctx, first) },
-			func() error { return customerClient.Create(ctx, second) },
-			func() error { return customerClient.Delete(ctx, first) },
-			func() error { return customerClient.Create(ctx, binding(first.GetName(), "replacement-binding")) },
-			func() error { return customerClient.Delete(ctx, second) },
-		} {
-			if err := change(); err != nil {
-				t.Fatal(err)
-			}
-			reconcile()
-			if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(&issued), &issued); err != nil {
-				t.Fatal(err)
-			}
-			if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(stored), stored); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(beforeCertificate, &issued) || !reflect.DeepEqual(beforeSecret, stored) {
-				t.Fatal("binding change mutated issuance resources or stored key pair")
-			}
-			if tc.UID != beforeRequest.UID || !reflect.DeepEqual(tc.Spec, beforeRequest.Spec) || tc.Status.CertificateRevision != beforeRequest.Status.CertificateRevision || !reflect.DeepEqual(tc.Status.RequiredDNSRecords, beforeRequest.Status.RequiredDNSRecords) {
-				t.Fatal("binding change altered shared request identity, revision or challenge CNAME")
-			}
-		}
-	})
+	if tc.Status.CertificateRevision == "" {
+		t.Fatal("missing public revision")
+	}
+	writerAllowed = false
+	reconcile()
+	assertSuspended()
+	writerAllowed = true
 	unavailable = true
 	reconcile()
 	assertSuspended()
@@ -173,12 +125,7 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(&issued), &issued); err != nil {
 		t.Fatal(err)
 	}
-	if err := unstructured.SetNestedField(endpoint.Object, "Deleting", "spec", "lifecycle"); err != nil {
-		t.Fatal(err)
-	}
-	if err := reservationClient.Update(ctx, endpoint); err != nil {
-		t.Fatal(err)
-	}
+	reconciler.ManagedIssuance.WriterUID = "recreated-writer"
 	reconcile()
 	assertSuspended()
 	if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(stored), stored); err != nil {

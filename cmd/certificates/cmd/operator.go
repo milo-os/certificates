@@ -46,7 +46,7 @@ import (
 	certificatesv1alpha1 "go.miloapis.com/certificates/api/v1alpha1"
 	"go.miloapis.com/certificates/internal/config"
 	"go.miloapis.com/certificates/internal/controller"
-	"go.miloapis.com/certificates/internal/managedconnect"
+	"go.miloapis.com/certificates/internal/managedissuance"
 	webhookv1alpha1 "go.miloapis.com/certificates/internal/webhook/v1alpha1"
 )
 
@@ -65,19 +65,19 @@ func init() {
 }
 
 type issuanceFlags struct {
-	managedConnectKubeconfig string
-	managedConnect           managedconnect.Authorizer
-	certificateNamespace     string
-	http01ClusterIssuer      string
-	dns01ClusterIssuer       string
-	dns01DelegationZone      string
-	dnsResolverAddress       string
-	deniedDomainSuffixes     []string
-	writerIdentities         []string
-	serviceIdentities        []string
-	deleterIdentities        []string
-	maxConcurrent            int
-	maxUnconfirmed           time.Duration
+	managedIssuanceKubeconfig string
+	managedIssuance           managedissuance.Authorizer
+	certificateNamespace      string
+	http01ClusterIssuer       string
+	dns01ClusterIssuer        string
+	dns01DelegationZone       string
+	dnsResolverAddress        string
+	deniedDomainSuffixes      []string
+	writerIdentities          []string
+	serviceIdentities         []string
+	deleterIdentities         []string
+	maxConcurrent             int
+	maxUnconfirmed            time.Duration
 }
 
 func (f issuanceFlags) denied() []string {
@@ -88,23 +88,23 @@ func (f issuanceFlags) denied() []string {
 }
 
 func (f issuanceFlags) validate() error {
-	managed := f.managedConnect
-	if f.managedConnectKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(managed.WriterIdentities) != 0 {
-		if f.managedConnectKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(managed.WriterIdentities) == 0 {
-			return errors.New("all --managed-connect-* flags are required together")
+	managed := f.managedIssuance
+	if f.managedIssuanceKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(managed.WriterIdentities) != 0 || managed.WriterUID != "" {
+		if f.managedIssuanceKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(managed.WriterIdentities) != 1 || strings.TrimSpace(managed.WriterUID) == "" {
+			return errors.New("all --managed-issuance-* flags are required together")
 		}
 		if f.dns01ClusterIssuer == "" || f.dns01DelegationZone == "" {
-			return errors.New("managed Connect issuance requires the DNS01 issuer and delegation zone")
+			return errors.New("managed service issuance requires the DNS01 issuer and delegation zone")
 		}
 		if len(kvalidation.IsDNS1123Subdomain(managed.DomainSuffix)) != 0 || !strings.Contains(managed.DomainSuffix, ".") {
-			return errors.New("managed Connect domain suffix must be a lowercase DNS domain with at least two labels")
+			return errors.New("managed service domain suffix must be a lowercase DNS domain with at least two labels")
 		}
 		if len(kvalidation.IsDNS1123Label(managed.Namespace)) != 0 {
-			return errors.New("managed Connect namespace must be a valid namespace name")
+			return errors.New("managed service namespace must be a valid namespace name")
 		}
 		for _, identity := range managed.WriterIdentities {
 			if strings.TrimSpace(identity) == "" {
-				return errors.New("managed Connect writer identities must not be empty")
+				return errors.New("managed service writer identities must not be empty")
 			}
 		}
 	}
@@ -252,12 +252,12 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				}
 			}
 
-			managedConnect, err := issuance.managedAuthorizer()
+			managedIssuance, err := issuance.managedAuthorizer()
 			if err != nil {
 				return err
 			}
 			if err := (&controller.TLSCertificateReconciler{
-				ManagedConnect:          managedConnect,
+				ManagedIssuance:         managedIssuance,
 				CertificateNamespace:    issuance.certificateNamespace,
 				HTTP01ClusterIssuer:     issuance.http01ClusterIssuer,
 				DNS01ClusterIssuer:      issuance.dns01ClusterIssuer,
@@ -282,7 +282,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 
 			if serverConfig.WebhookServer != nil {
 				if err := webhookv1alpha1.SetupWebhookWithManager(mgr.GetLocalManager(), &webhookv1alpha1.Validator{
-					ManagedConnect:       managedConnect,
+					ManagedIssuance:      managedIssuance,
 					DeniedDomainSuffixes: issuance.denied(),
 					WriterIdentities:     issuance.writerIdentities,
 					ServiceIdentities:    issuance.serviceIdentities,
@@ -330,7 +330,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.dns01DelegationZone, "dns01-delegation-zone", "",
 		"DNS zone the DNS01 issuer writes challenge records into. Each name's _acme-challenge record must be a CNAME to the random target listed in the TLSCertificate's status.requiredDNSRecords, under this zone.")
 	cmd.Flags().StringSliceVar(&issuance.deniedDomainSuffixes, "denied-domain-suffixes", []string{"datumproxy.net", "datum.net", "datum-staging.net", "datumdomains.net", "miloapis.com", "datumapis.com"},
-		"Protected domains, including names beneath them. Only reservation-bound managed issuance can receive an exception; the DNS01 delegation zone is always denied.")
+		"Protected domains, including names beneath them. Only Project-scoped managed issuance can receive an exception; the DNS01 delegation zone is always denied.")
 	cmd.Flags().StringSliceVar(&issuance.writerIdentities, "allowed-writer-identities", []string{"system:control@networking.datumapis.com"},
 		"Ordinary TLSCertificate writer usernames. Empty disables ordinary identity checks, but not status or managed issuance checks.")
 	cmd.Flags().StringSliceVar(&issuance.serviceIdentities, "service-identities", nil,
@@ -344,11 +344,12 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.dnsResolverAddress, "dns-resolver-address", "",
 		"host:port of the DNS server used to check DNS01 delegation. Uses the system resolvers when empty.")
 
-	cmd.Flags().StringVar(&issuance.managedConnectKubeconfig, "managed-connect-kubeconfig", "", "Read-only kubeconfig pinned to the trusted Connect service-provider Project.")
-	cmd.Flags().StringVar(&issuance.managedConnect.ClusterName, "managed-connect-cluster-name", "", "Exact trusted Connect Project name in Milo discovery and admission context.")
-	cmd.Flags().StringVar(&issuance.managedConnect.Namespace, "managed-connect-namespace", "", "Trusted ConnectEndpoint and TLSCertificate namespace.")
-	cmd.Flags().StringVar(&issuance.managedConnect.DomainSuffix, "managed-connect-domain-suffix", "", "Managed Connect hostname boundary; live reservation authorization is also required.")
-	cmd.Flags().StringSliceVar(&issuance.managedConnect.WriterIdentities, "managed-connect-writer-identities", nil, "Exact usernames permitted to request managed Connect certificates.")
+	cmd.Flags().StringVar(&issuance.managedIssuanceKubeconfig, "managed-issuance-kubeconfig", "", "Access-review kubeconfig pinned to the trusted service service-provider Project.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.ClusterName, "managed-issuance-cluster-name", "", "Exact trusted service Project name in Milo discovery and admission context.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.Namespace, "managed-issuance-namespace", "", "Trusted service Project namespace.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.DomainSuffix, "managed-issuance-domain-suffix", "", "Managed service hostname boundary; live writer authorization is also required.")
+	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterIdentities, "managed-issuance-writer-identities", nil, "Exact usernames permitted to request managed service certificates.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.WriterUID, "managed-issuance-writer-uid", "", "Exact authenticated UID of the dedicated service Project writer.")
 
 	zapFlags := flag.NewFlagSet("zap", flag.ContinueOnError)
 	opts.BindFlags(zapFlags)
@@ -357,21 +358,22 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	return cmd
 }
 
-func (f issuanceFlags) managedAuthorizer() (*managedconnect.Authorizer, error) {
-	if f.managedConnectKubeconfig == "" {
+func (f issuanceFlags) managedAuthorizer() (*managedissuance.Authorizer, error) {
+	if f.managedIssuanceKubeconfig == "" {
 		return nil, nil
 	}
-	cfg, err := clientcmd.BuildConfigFromFlags("", f.managedConnectKubeconfig)
+	cfg, err := clientcmd.BuildConfigFromFlags("", f.managedIssuanceKubeconfig)
 	if err != nil {
-		return nil, errors.New("loading managed Connect reader kubeconfig failed")
+		return nil, errors.New("loading managed service reader kubeconfig failed")
 	}
 	cfg.Timeout = 10 * time.Second
 	reader, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
-		return nil, errors.New("creating managed Connect reservation reader failed")
+		return nil, errors.New("creating managed service authorization reviewer failed")
 	}
-	authorizer := f.managedConnect
-	authorizer.Reader = reader
+	authorizer := f.managedIssuance
+
+	authorizer.Reviews = reader
 	authorizer.DelegationZone = f.dns01DelegationZone
 	return &authorizer, nil
 }

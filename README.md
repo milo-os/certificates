@@ -126,6 +126,22 @@ An older or equal-NotBefore candidate cannot replace the stored certificate;
 expiry is never used to order replacements. Existing consumers can continue
 reading validity dates, but must adopt the revision for reliable rotation.
 
+For a future source-owned delivery worker, `internal/controller.MatchesDeliveryPin`
+checks a single explicit DNS01 name against the stored pair, current-generation
+conditions and a fresh CNAME lookup. Supply the target from the service-owned
+delegation anchor, not the request or its status, the expected UID/revision
+from authorized intent, and the namespace from service configuration. The
+predicate returns only a boolean; it is not an authorization or a delivery API.
+
+Dynamic gateway delivery is not enabled. It still needs a source-owned worker
+that independently checks current writer and reservation authorization and binds
+the live request incarnation to exactly one authenticated selected cell. Do not
+grant Connect read access to the shared issuance namespace or give a central
+controller cell credentials. Rotation, withdrawal and moves need durable
+UID-bound receipts, invalidation of the old registration and material, and
+acknowledgment by the selected cell before reporting delivery. A matching
+source revision alone establishes none of these, nor gateway readiness.
+
 ## Service-managed public certificates
 
 A service can request one non-wildcard hostname below its configured DNS suffix.

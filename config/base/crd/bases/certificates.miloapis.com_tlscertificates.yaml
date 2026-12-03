@@ -100,6 +100,9 @@ spec:
                 x-kubernetes-validations:
                 - message: issuance is immutable
                   rule: self == oldSelf
+              managedWriterUID:
+                minLength: 1
+                type: string
             required:
             - dnsNames
             type: object
@@ -107,9 +110,16 @@ spec:
             - message: wildcard names require DNS01 or Auto issuance
               rule: '!has(self.issuance) || self.issuance != ''HTTP01'' || !self.dnsNames.exists(n,
                 n.startsWith(''*.''))'
+            - message: managedWriterUID is immutable
+              rule: has(self.managedWriterUID) == has(oldSelf.managedWriterUID)
+            - message: managedWriterUID is immutable
+              rule: '!has(self.managedWriterUID) || self.managedWriterUID == oldSelf.managedWriterUID'
           status:
             description: TLSCertificateStatus defines the observed state of TLSCertificate.
             properties:
+              certificateRevision:
+                pattern: ^[a-f0-9]{64}$
+                type: string
               challenges:
                 description: Challenges are the live ACME challenges the consumer
                   may need to serve.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -44,6 +46,7 @@ import (
 	certificatesv1alpha1 "go.miloapis.com/certificates/api/v1alpha1"
 	"go.miloapis.com/certificates/internal/config"
 	"go.miloapis.com/certificates/internal/controller"
+	"go.miloapis.com/certificates/internal/managedissuance"
 	webhookv1alpha1 "go.miloapis.com/certificates/internal/webhook/v1alpha1"
 )
 
@@ -62,17 +65,19 @@ func init() {
 }
 
 type issuanceFlags struct {
-	certificateNamespace string
-	http01ClusterIssuer  string
-	dns01ClusterIssuer   string
-	dns01DelegationZone  string
-	dnsResolverAddress   string
-	deniedDomainSuffixes []string
-	writerIdentities     []string
-	serviceIdentities    []string
-	deleterIdentities    []string
-	maxConcurrent        int
-	maxUnconfirmed       time.Duration
+	managedIssuanceKubeconfig string
+	managedIssuance           managedissuance.Authorizer
+	certificateNamespace      string
+	http01ClusterIssuer       string
+	dns01ClusterIssuer        string
+	dns01DelegationZone       string
+	dnsResolverAddress        string
+	deniedDomainSuffixes      []string
+	writerIdentities          []string
+	serviceIdentities         []string
+	deleterIdentities         []string
+	maxConcurrent             int
+	maxUnconfirmed            time.Duration
 }
 
 func (f issuanceFlags) denied() []string {
@@ -83,6 +88,26 @@ func (f issuanceFlags) denied() []string {
 }
 
 func (f issuanceFlags) validate() error {
+	managed := f.managedIssuance
+	if f.managedIssuanceKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(managed.WriterIdentities) != 0 || managed.WriterUID != "" {
+		if f.managedIssuanceKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(managed.WriterIdentities) != 1 || strings.TrimSpace(managed.WriterUID) == "" {
+			return errors.New("all --managed-issuance-* flags are required together")
+		}
+		if f.dns01ClusterIssuer == "" || f.dns01DelegationZone == "" {
+			return errors.New("managed service issuance requires the DNS01 issuer and delegation zone")
+		}
+		if len(kvalidation.IsDNS1123Subdomain(managed.DomainSuffix)) != 0 || !strings.Contains(managed.DomainSuffix, ".") {
+			return errors.New("managed service domain suffix must be a lowercase DNS domain with at least two labels")
+		}
+		if len(kvalidation.IsDNS1123Label(managed.Namespace)) != 0 {
+			return errors.New("managed service namespace must be a valid namespace name")
+		}
+		for _, identity := range managed.WriterIdentities {
+			if strings.TrimSpace(identity) == "" {
+				return errors.New("managed service writer identities must not be empty")
+			}
+		}
+	}
 	if f.certificateNamespace == "" {
 		return errors.New("--certificate-namespace is required")
 	}
@@ -227,7 +252,12 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				}
 			}
 
+			managedIssuance, err := issuance.managedAuthorizer()
+			if err != nil {
+				return err
+			}
 			if err := (&controller.TLSCertificateReconciler{
+				ManagedIssuance:         managedIssuance,
 				CertificateNamespace:    issuance.certificateNamespace,
 				HTTP01ClusterIssuer:     issuance.http01ClusterIssuer,
 				DNS01ClusterIssuer:      issuance.dns01ClusterIssuer,
@@ -252,6 +282,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 
 			if serverConfig.WebhookServer != nil {
 				if err := webhookv1alpha1.SetupWebhookWithManager(mgr.GetLocalManager(), &webhookv1alpha1.Validator{
+					ManagedIssuance:      managedIssuance,
 					DeniedDomainSuffixes: issuance.denied(),
 					WriterIdentities:     issuance.writerIdentities,
 					ServiceIdentities:    issuance.serviceIdentities,
@@ -299,9 +330,9 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.dns01DelegationZone, "dns01-delegation-zone", "",
 		"DNS zone the DNS01 issuer writes challenge records into. Each name's _acme-challenge record must be a CNAME to the random target listed in the TLSCertificate's status.requiredDNSRecords, under this zone.")
 	cmd.Flags().StringSliceVar(&issuance.deniedDomainSuffixes, "denied-domain-suffixes", []string{"datumproxy.net", "datum.net", "datum-staging.net", "datumdomains.net", "miloapis.com", "datumapis.com"},
-		"Domains the service never issues for, including every name beneath them. The DNS01 delegation zone is always denied.")
+		"Protected domains, including names beneath them. Only Project-scoped managed issuance can receive an exception; the DNS01 delegation zone is always denied.")
 	cmd.Flags().StringSliceVar(&issuance.writerIdentities, "allowed-writer-identities", []string{"system:control@networking.datumapis.com"},
-		"Usernames allowed to create, change or delete TLSCertificates. Empty turns off every identity check except the status one.")
+		"Ordinary TLSCertificate writer usernames. Empty disables ordinary identity checks, but not status or managed issuance checks.")
 	cmd.Flags().StringSliceVar(&issuance.serviceIdentities, "service-identities", nil,
 		"Usernames this service uses in project control planes. Only they may write TLSCertificate status. Required when the admission webhook is enabled.")
 	cmd.Flags().StringSliceVar(&issuance.deleterIdentities, "allowed-deleter-identities",
@@ -313,11 +344,38 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.dnsResolverAddress, "dns-resolver-address", "",
 		"host:port of the DNS server used to check DNS01 delegation. Uses the system resolvers when empty.")
 
+	cmd.Flags().StringVar(&issuance.managedIssuanceKubeconfig, "managed-issuance-kubeconfig", "", "Access-review kubeconfig pinned to the trusted service service-provider Project.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.ClusterName, "managed-issuance-cluster-name", "", "Exact trusted service Project name in Milo discovery and admission context.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.Namespace, "managed-issuance-namespace", "", "Trusted service Project namespace.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.DomainSuffix, "managed-issuance-domain-suffix", "", "Managed service hostname boundary; live writer authorization is also required.")
+	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterIdentities, "managed-issuance-writer-identities", nil, "Exact usernames permitted to request managed service certificates.")
+	cmd.Flags().StringVar(&issuance.managedIssuance.WriterUID, "managed-issuance-writer-uid", "", "Exact authenticated UID of the dedicated service Project writer.")
+
 	zapFlags := flag.NewFlagSet("zap", flag.ContinueOnError)
 	opts.BindFlags(zapFlags)
 	cmd.Flags().AddGoFlagSet(zapFlags)
 
 	return cmd
+}
+
+func (f issuanceFlags) managedAuthorizer() (*managedissuance.Authorizer, error) {
+	if f.managedIssuanceKubeconfig == "" {
+		return nil, nil
+	}
+	cfg, err := clientcmd.BuildConfigFromFlags("", f.managedIssuanceKubeconfig)
+	if err != nil {
+		return nil, errors.New("loading managed service reader kubeconfig failed")
+	}
+	cfg.Timeout = 10 * time.Second
+	reader, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, errors.New("creating managed service authorization reviewer failed")
+	}
+	authorizer := f.managedIssuance
+
+	authorizer.Reviews = reader
+	authorizer.DelegationZone = f.dns01DelegationZone
+	return &authorizer, nil
 }
 
 func localCacheObjects(namespace string, separateCertManager bool) map[client.Object]cache.ByObject {

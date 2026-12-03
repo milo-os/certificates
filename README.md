@@ -22,9 +22,10 @@ spec:
   HTTP01 cannot issue wildcards.
 - The service does not verify that the project controls the names. Callers
   create a `TLSCertificate` only for names they have already verified. Names
-  under `--denied-domain-suffixes` and the DNS01 delegation zone are always
-  rejected, as are public suffixes and names whose top-level domain is not a
-  public ICANN domain.
+  under `--denied-domain-suffixes` are rejected unless explicitly authorized by
+  the Project-scoped managed issuance path below. The DNS01 delegation zone,
+  public suffixes and names whose top-level domain is not a public ICANN domain
+  are always rejected.
 - HTTP01: the consumer serves each entry in `status.challenges` at
   `http://<dnsName>/.well-known/acme-challenge/<token>` with body `<key>`.
 - DNS01: the service assigns each name a random delegation target, listed in
@@ -47,7 +48,8 @@ spec:
   `certificates_dns01_delegation_unconfirmed_seconds` metric reports how long
   each certificate has gone unconfirmed; alert on it passing an hour. The
   current certificate keeps being served while suspended.
-- `dnsNames` and `issuance` are immutable.
+- `dnsNames`, `issuance` and `managedWriterUID` (including its presence)
+  are immutable.
 - The key pair is never written to the project control plane, so no project
   user can read the private key, and the API does not name where it is held.
   Once issued, `Ready` turns `True` and `status.notBefore` and
@@ -108,8 +110,57 @@ or the service cluster when unset) finds the key pair at:
 
 The Secret is `kubernetes.io/tls` and carries the label
 `certificates.miloapis.com/upstream-uid: <uid>`; check it before use. Wait for
-`Ready=True`, and treat a change in `status.notAfter` as the signal that a
-renewal has replaced the key pair.
+`Ready=True`, and treat a change in `status.certificateRevision` as the signal
+that the stored certificate has changed. This is the lowercase, 64-character
+hex SHA-256 of the leaf certificate's DER bytes, also available as
+`CertificateRevision(leaf.Raw)` in the API package. It is not a hash of PEM,
+the chain or the private key, and it is not an ordered sequence number.
+
+Before delivery, verify the stored Secret's UID label, exact SAN set, matching
+private key and current validity. Compute the leaf fingerprint and require it
+to equal the current status revision; a Secret write and a project status write
+are not atomic. On mismatch or unavailable status, retry rather than delivering
+an obsolete version. Re-read current desired state before acknowledging delivery.
+Same-expiry renewals and later-issued shorter-lived rekeys change the revision.
+An older or equal-NotBefore candidate cannot replace the stored certificate;
+expiry is never used to order replacements. Existing consumers can continue
+reading validity dates, but must adopt the revision for reliable rotation.
+
+## Service-managed public certificates
+
+A service can request one non-wildcard hostname below its configured DNS suffix.
+It supplies explicit `issuance: DNS01`, one `dnsNames` entry and its authenticated
+`managedWriterUID`. This immutable UID is not a secret or a grant. The validating
+webhook requires the configured username and UID, namespace, and exact singleton
+Milo Project API group, kind and name from authenticated request context. The
+scoped writer cannot use ordinary issuance. Other writers cannot use this path.
+The suffix apex, lookalike suffixes and ACME delegation zone are not eligible.
+
+The caller owns allocation, cleanup and DNS publication; Certificates never
+reads its application resources. A compromised authorized writer can request
+any eligible hostname within its suffix, still subject to DNS01 ownership proof.
+During reconciliation, Certificates independently checks the discovery Project,
+namespace, immutable writer UID and hostname policy, then creates an uncached
+namespaced `LocalSubjectAccessReview` for that writer's certificate-create
+permission. Denial, review errors or loss of policy suspend the cert-manager
+Certificate; the stored key remains private. Periodic checks are not atomic with
+ACME. Suspension neither revokes an issued certificate nor closes a TLS session.
+
+Keep provisioning disabled until the deployed Milo API supports this review
+and the result agrees with real Project-scoped API authorization before and after
+grant withdrawal. Check cross-Project reads and writes separately. Do not grant
+cluster-wide review or impersonation as a substitute. Inventory legacy requests
+and plan explicit replacement before changing schemas; do not adopt them by name.
+
+The caller publishes the exact challenge CNAME from `status.requiredDNSRecords`;
+the existing DNS01 issuer handles delegated TXT. No private key or issuance
+Secret is written into either Project. Runtime delivery remains a consumer
+responsibility. Prefer named-Secret `get` RBAC. If dynamic names require
+namespace-wide `get`, it grants access to every known Secret name in that
+namespace; label filtering is not an authorization boundary. No `list` or
+`watch` permission is needed for polling. `--certificate-namespace` selects the
+entire operator's issuance/storage namespace, not a managed-only subnamespace;
+do not deploy a second competing reconciler merely to isolate managed Secrets.
 
 ## Flags
 
@@ -119,8 +170,14 @@ renewal has replaced the key pair.
 | `--http01-cluster-issuer` | empty | cert-manager ClusterIssuer for HTTP01. HTTP01 requests are not accepted when empty |
 | `--dns01-cluster-issuer` | empty | cert-manager ClusterIssuer for DNS01. It must follow CNAMEs (`cnameStrategy: Follow`) and be able to write only to the delegation zone |
 | `--dns01-delegation-zone` | empty | Zone the DNS01 issuer writes challenge records into. Required with `--dns01-cluster-issuer` |
-| `--denied-domain-suffixes` | `datumproxy.net,datum.net,datum-staging.net,datumdomains.net,miloapis.com,datumapis.com` | Domains never issued for, including every name beneath them |
-| `--allowed-writer-identities` | `system:control@networking.datumapis.com` | Usernames allowed to create, change or delete a `TLSCertificate`. Empty turns off every identity check except the status one |
+| `--denied-domain-suffixes` | `datumproxy.net,datum.net,datum-staging.net,datumdomains.net,miloapis.com,datumapis.com` | Protected domains, including every name beneath them; only Project-scoped managed issuance can receive an exception |
+| `--managed-issuance-kubeconfig` | empty | Dedicated reviewer kubeconfig pinned to the trusted service-provider Project |
+| `--managed-issuance-cluster-name` | empty | Exact Milo Project name in discovery and authenticated admission context |
+| `--managed-issuance-namespace` | empty | Namespace for managed TLSCertificates |
+| `--managed-issuance-domain-suffix` | empty | Canonical lowercase managed domain boundary |
+| `--managed-issuance-writer-identities` | empty | Exactly one authenticated writer username |
+| `--managed-issuance-writer-uid` | empty | Exact authenticated UID of the writer |
+| `--allowed-writer-identities` | `system:control@networking.datumapis.com` | Ordinary writer usernames. Empty disables ordinary identity checks, but not status or managed issuance checks |
 | `--service-identities` | empty | The service's usernames in project control planes. Only they may write status. Required when the webhook is enabled |
 | `--allowed-deleter-identities` | `system:control@platform.miloapis.com`, kube-system namespace-controller and generic-garbage-collector | Extra usernames allowed to delete a `TLSCertificate` and make metadata-only changes, such as removing finalizers: whatever deletes namespaces and collects garbage in project control planes. Milo's controller manager uses `system:control@platform.miloapis.com`. Preview environments use `control@platform.miloapis.com`, without the `system:` prefix, and must override this flag. The kube-system ServiceAccounts apply only to a stock kube-controller-manager |
 | `--max-concurrent-reconciles` | `8` | TLSCertificates reconciled in parallel |
@@ -131,6 +188,13 @@ renewal has replaced the key pair.
 
 Point the issuers at the ACME staging endpoint in non-production environments;
 the service never hardcodes an ACME server.
+
+All six `--managed-issuance-*` flags must be supplied together, along with the
+DNS01 issuer and delegation zone. They are CLI flags alongside
+`--server-config=/config/config.yaml`, not fields in that YAML. Configure both
+admission and controller deployments consistently. The reviewer kubeconfig can
+be mounted at `/etc/certificates/managed-connect/kubeconfig.yaml`; its credentials
+must only allow creating namespaced access reviews, not stored resource writes or Secret access.
 
 ## Operator config
 

@@ -49,7 +49,7 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 			return nil
 		},
 	}).Build()
-	tc := &certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "connect", UID: "certificate-uid"},
+	tc := &certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "connect", UID: "certificate-uid", Generation: 1},
 		Spec: certificates.TLSCertificateSpec{DNSNames: []certificates.DNSName{"opaque.connect.datum.net"}, Issuance: certificates.IssuanceModeDNS01, ManagedWriterUID: "writer-uid"},
 	}
 	resolver := &fakeResolver{records: map[string]string{}, transient: map[string]bool{}}
@@ -113,9 +113,44 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	if tc.Status.CertificateRevision == "" {
 		t.Fatal("missing public revision")
 	}
+	pin := DeliveryPin{CertificateUID: tc.UID, Revision: tc.Status.CertificateRevision, Hostname: string(tc.Spec.DNSNames[0]), DelegationTarget: record.Content, StorageNamespace: stored.Namespace}
+	matches := func() bool { return MatchesDeliveryPin(ctx, resolver, pin, tc, stored, time.Now()) }
+	if !matches() {
+		t.Fatal("valid source material rejected")
+	}
+	resolver.remove(record.Name)
+	if matches() {
+		t.Fatal("cached status accepted after DNS withdrawal")
+	}
+	resolver.set(record.Name, record.Content)
+	rotated := managedIssuedSecret(t, name, stored.Namespace, tc)
+	stored = rotated
+	if matches() {
+		t.Fatal("accepted rotated material with stale status")
+	}
+	leaf, err := parseLeaf(rotated.Data[corev1.TLSCertKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc.Status.CertificateRevision = certificates.CertificateRevision(leaf.Raw)
+	if matches() {
+		t.Fatal("accepted rotated status with stale intent")
+	}
+	pin.Revision = tc.Status.CertificateRevision
+	if !matches() {
+		t.Fatal("matching rotated material rejected")
+	}
+	pin.CertificateUID = "recreated"
+	if matches() {
+		t.Fatal("accepted a different certificate incarnation")
+	}
+	pin.CertificateUID = tc.UID
 	writerAllowed = false
 	reconcile()
 	assertSuspended()
+	if matches() {
+		t.Fatal("accepted retained material after withdrawal")
+	}
 	writerAllowed = true
 	unavailable = true
 	reconcile()

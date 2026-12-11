@@ -88,10 +88,10 @@ func (r *TLSCertificateReconciler) ensureAnchor(
 	ctx context.Context,
 	clusterName multicluster.ClusterName,
 	tc *certificatesv1alpha1.TLSCertificate,
-	certName string,
+	namespace, certName string,
 ) (*corev1.ConfigMap, error) {
 	c := r.mgr.GetLocalManager().GetClient()
-	anchor := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: certName, Namespace: r.CertificateNamespace}}
+	anchor := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: certName, Namespace: namespace}}
 	err := c.Get(ctx, client.ObjectKeyFromObject(anchor), anchor)
 	switch {
 	case apierrors.IsNotFound(err):

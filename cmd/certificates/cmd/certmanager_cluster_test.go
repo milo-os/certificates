@@ -58,7 +58,7 @@ func TestNewCertManagerClusterWiring(t *testing.T) {
 	}
 
 	const namespace = "certificates-system"
-	if _, err := newCertManagerCluster(ctx, path, namespace); err == nil {
+	if _, err := newCertManagerCluster(ctx, path, []string{namespace}); err == nil {
 		t.Fatal("expected startup to fail while the namespace is missing on the cert-manager cluster")
 	}
 
@@ -69,7 +69,11 @@ func TestNewCertManagerClusterWiring(t *testing.T) {
 	if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}); err != nil {
 		t.Fatal(err)
 	}
-	certManager, err := newCertManagerCluster(ctx, path, namespace)
+	const projectNamespace = "certificates-project-a"
+	if _, err := newCertManagerCluster(ctx, path, []string{namespace, projectNamespace}); err == nil {
+		t.Fatal("expected startup to fail while a project namespace is missing on the cert-manager cluster")
+	}
+	certManager, err := newCertManagerCluster(ctx, path, []string{namespace})
 	if err != nil || certManager == nil {
 		t.Fatalf("expected a cert-manager cluster, got %v (err %v)", certManager, err)
 	}
@@ -81,7 +85,7 @@ func TestNewCertManagerClusterWiring(t *testing.T) {
 	mgr, err := mcmanager.New(localCfg, mcsingle.New("single", local), ctrl.Options{
 		Scheme:  scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
-		Cache:   cache.Options{ByObject: localCacheObjects(namespace, true)},
+		Cache:   cache.Options{ByObject: localCacheObjects([]string{namespace}, true)},
 	})
 	if err != nil {
 		t.Fatalf("local manager must start without cert-manager CRDs: %v", err)

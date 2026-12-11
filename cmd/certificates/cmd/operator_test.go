@@ -5,6 +5,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -123,31 +124,65 @@ func TestProjectChecker(t *testing.T) {
 }
 
 func TestCertManagerClusterUnsetKeepsLocalCluster(t *testing.T) {
-	cl, err := newCertManagerCluster(context.Background(), "", "certificates-system")
+	cl, err := newCertManagerCluster(context.Background(), "", []string{"certificates-system"})
 	if err != nil || cl != nil {
 		t.Fatalf("expected no separate cluster without a kubeconfig, got %v (err %v)", cl, err)
 	}
 
-	objects := localCacheObjects("certificates-system", false)
+	objects := localCacheObjects([]string{"certificates-system", "certificates-project-a"}, false)
 	for _, obj := range []client.Object{&corev1.ConfigMap{}, &corev1.Secret{}, &cmv1.Certificate{}, &acmev1.Order{}, &acmev1.Challenge{}} {
-		if !cachesType(objects, obj, "certificates-system") {
-			t.Errorf("local cache must scope %T to the certificate namespace", obj)
+		if !cachesType(objects, obj, "certificates-system", "certificates-project-a") {
+			t.Errorf("local cache must scope %T to exactly the certificate namespaces", obj)
 		}
 	}
 }
 
+func TestProjectCertificateNamespaces(t *testing.T) {
+	tests := []struct {
+		name    string
+		values  []string
+		want    map[multicluster.ClusterName]string
+		wantErr bool
+	}{
+		{name: "none", want: map[multicluster.ClusterName]string{}},
+		{name: "two projects", values: []string{"project-a=certs-a", "project-b=certs-b"},
+			want: map[multicluster.ClusterName]string{"project-a": "certs-a", "project-b": "certs-b"}},
+		{name: "missing separator", values: []string{"project-a"}, wantErr: true},
+		{name: "empty project", values: []string{"=certs-a"}, wantErr: true},
+		{name: "invalid namespace", values: []string{"project-a=Certs_A"}, wantErr: true},
+		{name: "shared namespace", values: []string{"project-a=certificates-system"}, wantErr: true},
+		{name: "project listed twice", values: []string{"project-a=certs-a", "project-a=certs-b"}, wantErr: true},
+		{name: "namespace given twice", values: []string{"project-a=certs-a", "project-b=certs-a"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := issuanceFlags{certificateNamespace: "certificates-system", projectNamespaces: tt.values}
+			got, err := f.projects()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got err %v, wantErr %v", err, tt.wantErr)
+			}
+			if (f.validate() != nil) != tt.wantErr {
+				t.Fatalf("validate disagrees with projects for %v", tt.values)
+			}
+			if !tt.wantErr && !maps.Equal(got, tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCertManagerClusterSetMovesIssuanceOffTheLocalCache(t *testing.T) {
-	objects := localCacheObjects("certificates-system", true)
+	objects := localCacheObjects([]string{"certificates-system"}, true)
 	if !cachesType(objects, &corev1.ConfigMap{}, "certificates-system") {
 		t.Error("delegation anchors must stay in the local cache")
 	}
 	for _, obj := range []client.Object{&corev1.Secret{}, &cmv1.Certificate{}, &acmev1.Order{}, &acmev1.Challenge{}} {
-		if cachesType(objects, obj, "") {
+		if cachesType(objects, obj) {
 			t.Errorf("local cache must not watch %T when cert-manager runs elsewhere", obj)
 		}
 	}
 
-	if _, err := newCertManagerCluster(context.Background(), filepath.Join(t.TempDir(), "missing"), "certificates-system"); err == nil {
+	if _, err := newCertManagerCluster(context.Background(), filepath.Join(t.TempDir(), "missing"), []string{"certificates-system"}); err == nil {
 		t.Fatal("expected an unreadable cert-manager kubeconfig to fail startup")
 	}
 }
@@ -188,16 +223,25 @@ func TestRequireNamespace(t *testing.T) {
 	}
 }
 
-func cachesType(objects map[client.Object]cache.ByObject, want client.Object, namespace string) bool {
+// cachesType reports whether objects caches want, scoped to exactly
+// namespaces, or to anything when namespaces is empty.
+func cachesType(objects map[client.Object]cache.ByObject, want client.Object, namespaces ...string) bool {
 	for obj, by := range objects {
 		if reflect.TypeOf(obj) != reflect.TypeOf(want) {
 			continue
 		}
-		if namespace == "" {
+		if len(namespaces) == 0 {
 			return true
 		}
-		_, ok := by.Namespaces[namespace]
-		return ok && len(by.Namespaces) == 1
+		if len(by.Namespaces) != len(namespaces) {
+			return false
+		}
+		for _, ns := range namespaces {
+			if _, ok := by.Namespaces[ns]; !ok {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

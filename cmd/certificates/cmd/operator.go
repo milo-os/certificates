@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -63,6 +65,7 @@ func init() {
 
 type issuanceFlags struct {
 	certificateNamespace string
+	projectNamespaces    []string
 	http01ClusterIssuer  string
 	dns01ClusterIssuer   string
 	dns01DelegationZone  string
@@ -82,9 +85,41 @@ func (f issuanceFlags) denied() []string {
 	return append(slices.Clone(f.deniedDomainSuffixes), f.dns01DelegationZone)
 }
 
+// projects parses --project-certificate-namespace. Each value is
+// <project>=<namespace>, naming a namespace no other project and not
+// --certificate-namespace uses.
+func (f issuanceFlags) projects() (map[multicluster.ClusterName]string, error) {
+	projects := map[multicluster.ClusterName]string{}
+	used := map[string]string{}
+	for _, value := range f.projectNamespaces {
+		project, namespace, ok := strings.Cut(value, "=")
+		if !ok || project == "" {
+			return nil, fmt.Errorf("--project-certificate-namespace %q: want <project>=<namespace>", value)
+		}
+		if errs := validation.IsDNS1123Label(namespace); len(errs) > 0 {
+			return nil, fmt.Errorf("--project-certificate-namespace %q: namespace: %s", value, strings.Join(errs, "; "))
+		}
+		if namespace == f.certificateNamespace {
+			return nil, fmt.Errorf("--project-certificate-namespace %q: namespace is --certificate-namespace, which every other project shares", value)
+		}
+		if _, ok := projects[multicluster.ClusterName(project)]; ok {
+			return nil, fmt.Errorf("--project-certificate-namespace: project %q is listed twice", project)
+		}
+		if other, ok := used[namespace]; ok {
+			return nil, fmt.Errorf("--project-certificate-namespace: namespace %q is given to both %q and %q", namespace, other, project)
+		}
+		projects[multicluster.ClusterName(project)] = namespace
+		used[namespace] = project
+	}
+	return projects, nil
+}
+
 func (f issuanceFlags) validate() error {
 	if f.certificateNamespace == "" {
 		return errors.New("--certificate-namespace is required")
+	}
+	if _, err := f.projects(); err != nil {
+		return err
 	}
 	if (f.dns01ClusterIssuer == "") != (f.dns01DelegationZone == "") {
 		return errors.New("--dns01-cluster-issuer and --dns01-delegation-zone must be set together")
@@ -190,7 +225,13 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				return fmt.Errorf("initializing cluster discovery: %w", err)
 			}
 
-			certManager, err := newCertManagerCluster(ctx, serverConfig.CertManagerKubeconfigPath, issuance.certificateNamespace)
+			projectNamespaces, err := issuance.projects()
+			if err != nil {
+				return err
+			}
+			namespaces := controller.CertificateNamespaces(issuance.certificateNamespace, projectNamespaces)
+
+			certManager, err := newCertManagerCluster(ctx, serverConfig.CertManagerKubeconfigPath, namespaces)
 			if err != nil {
 				return err
 			}
@@ -204,7 +245,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				LeaderElectionID:        "certificates.miloapis.com",
 				LeaderElectionNamespace: leaderElectionNamespace,
 				Cache: cache.Options{
-					ByObject: localCacheObjects(issuance.certificateNamespace, certManager != nil),
+					ByObject: localCacheObjects(namespaces, certManager != nil),
 				},
 			}
 
@@ -229,6 +270,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 
 			if err := (&controller.TLSCertificateReconciler{
 				CertificateNamespace:    issuance.certificateNamespace,
+				ProjectNamespaces:       projectNamespaces,
 				HTTP01ClusterIssuer:     issuance.http01ClusterIssuer,
 				DNS01ClusterIssuer:      issuance.dns01ClusterIssuer,
 				DNS01DelegationZone:     issuance.dns01DelegationZone,
@@ -245,6 +287,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				Manager:              mgr,
 				Projects:             projects,
 				CertificateNamespace: issuance.certificateNamespace,
+				ProjectNamespaces:    projectNamespaces,
 				CertManager:          certManager,
 			}); err != nil {
 				return fmt.Errorf("adding orphan sweeper: %w", err)
@@ -291,7 +334,9 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&leaderElectionNamespace, "leader-elect-namespace", "", "The namespace to use for leader election.")
 	cmd.Flags().StringVar(&serverConfigFile, "server-config", "", "Path to the server config file.")
 	cmd.Flags().StringVar(&issuance.certificateNamespace, "certificate-namespace", "certificates-system",
-		"Namespace that holds the cert-manager Certificates and issued Secrets backing every TLSCertificate on the cert-manager cluster, and delegation anchors on the local cluster.")
+		"Namespace that holds the cert-manager Certificates and issued Secrets backing every TLSCertificate on the cert-manager cluster, and delegation anchors on the local cluster, except for projects given their own namespace with --project-certificate-namespace.")
+	cmd.Flags().StringArrayVar(&issuance.projectNamespaces, "project-certificate-namespace", nil,
+		"<project>=<namespace>: keep that project's cert-manager Certificates and issued Secrets on the cert-manager cluster, and their anchors on the local cluster, in a namespace of its own, so access to the project's keys does not reach any other project's. Repeat for each project. Delegation anchors stay in --certificate-namespace. The namespace must exist on both clusters. Set it before the project issues certificates: resources already stored elsewhere are not moved, and its TLSCertificates are issued again.")
 	cmd.Flags().StringVar(&issuance.http01ClusterIssuer, "http01-cluster-issuer", "",
 		"cert-manager ClusterIssuer used for HTTP01 issuance. HTTP01 TLSCertificates are not accepted when empty.")
 	cmd.Flags().StringVar(&issuance.dns01ClusterIssuer, "dns01-cluster-issuer", "",
@@ -320,8 +365,8 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	return cmd
 }
 
-func localCacheObjects(namespace string, separateCertManager bool) map[client.Object]cache.ByObject {
-	serviceNamespace := map[string]cache.Config{namespace: {}}
+func localCacheObjects(namespaces []string, separateCertManager bool) map[client.Object]cache.ByObject {
+	serviceNamespace := cacheNamespaces(namespaces)
 	objects := map[client.Object]cache.ByObject{
 		&corev1.ConfigMap{}: {Namespaces: serviceNamespace},
 	}
@@ -335,7 +380,15 @@ func localCacheObjects(namespace string, separateCertManager bool) map[client.Ob
 	return objects
 }
 
-func newCertManagerCluster(ctx context.Context, kubeconfigPath, namespace string) (cluster.Cluster, error) {
+func cacheNamespaces(namespaces []string) map[string]cache.Config {
+	configs := make(map[string]cache.Config, len(namespaces))
+	for _, ns := range namespaces {
+		configs[ns] = cache.Config{}
+	}
+	return configs
+}
+
+func newCertManagerCluster(ctx context.Context, kubeconfigPath string, namespaces []string) (cluster.Cluster, error) {
 	if kubeconfigPath == "" {
 		return nil, nil
 	}
@@ -345,13 +398,15 @@ func newCertManagerCluster(ctx context.Context, kubeconfigPath, namespace string
 	}
 	cl, err := cluster.New(cfg, func(o *cluster.Options) {
 		o.Scheme = scheme
-		o.Cache.DefaultNamespaces = map[string]cache.Config{namespace: {}}
+		o.Cache.DefaultNamespaces = cacheNamespaces(namespaces)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating cert-manager cluster: %w", err)
 	}
-	if err := requireNamespace(ctx, cl.GetAPIReader(), namespace); err != nil {
-		return nil, err
+	for _, namespace := range namespaces {
+		if err := requireNamespace(ctx, cl.GetAPIReader(), namespace); err != nil {
+			return nil, err
+		}
 	}
 	return cl, nil
 }

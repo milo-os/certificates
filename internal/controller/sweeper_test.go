@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 )
 
 type localOnlyManager struct {
@@ -86,10 +87,62 @@ func TestSweepContinuesPastFailedDelete(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(failing), &corev1.Secret{}); err != nil {
 		t.Fatalf("failing orphan should remain: %v", err)
 	}
-	if _, ok := sweeper.missingSince["b"]; !ok {
+	if _, ok := sweeper.missingSince[sweepKey(namespace, "b")]; !ok {
 		t.Fatal("failed orphan must stay tracked so the next pass retries it")
 	}
 	if len(sweeper.missingSince) != 1 {
 		t.Fatalf("deleted orphans must be pruned, tracking %v", sweeper.missingSince)
+	}
+}
+
+func TestSweepContinuesPastUnlistableNamespace(t *testing.T) {
+	const shared, broken = "certs", "certs-broken"
+	scheme := runtime.NewScheme()
+	if err := errors.Join(clientgoscheme.AddToScheme(scheme), cmv1.AddToScheme(scheme)); err != nil {
+		t.Fatal(err)
+	}
+	orphan := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name:      "a",
+		Namespace: shared,
+		Labels:    map[string]string{UpstreamUIDLabel: "uid"},
+	}}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(orphan).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				var o client.ListOptions
+				o.ApplyOptions(opts)
+				if o.Namespace == broken {
+					return errors.New("forbidden")
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}).Build()
+
+	clock := time.Now()
+	sweeper := &OrphanSweeper{
+		Manager:              localOnlyManager{local: clientOnlyManager{client: c}},
+		CertificateNamespace: shared,
+		ProjectNamespaces:    map[multicluster.ClusterName]string{"project-a": broken},
+		GracePeriod:          time.Minute,
+		now:                  func() time.Time { return clock },
+	}
+	held := sweepKey(broken, "held")
+	sweeper.missingSince = map[string]time.Time{held: clock}
+	ctx := context.Background()
+
+	if err := sweeper.Sweep(ctx); err == nil {
+		t.Fatal("expected the listing failure to be returned")
+	}
+	clock = clock.Add(2 * time.Minute)
+	if err := sweeper.Sweep(ctx); err == nil {
+		t.Fatal("expected the listing failure to be returned")
+	}
+
+	if err := c.Get(ctx, client.ObjectKeyFromObject(orphan), &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("orphan in a listable namespace must still be swept: %v", err)
+	}
+	if _, ok := sweeper.missingSince[held]; !ok {
+		t.Fatal("tracking for an unlistable namespace must not be pruned")
 	}
 }

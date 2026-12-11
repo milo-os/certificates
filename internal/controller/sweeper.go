@@ -49,10 +49,15 @@ type OrphanSweeper struct {
 	Manager              mcmanager.Manager
 	Projects             ProjectChecker
 	CertificateNamespace string
-	CertManager          cluster.Cluster
-	Interval             time.Duration
-	GracePeriod          time.Duration
+	// ProjectNamespaces lists the namespaces of projects that keep their
+	// resources apart, as on TLSCertificateReconciler. Each one is swept too.
+	ProjectNamespaces map[multicluster.ClusterName]string
+	CertManager       cluster.Cluster
+	Interval          time.Duration
+	GracePeriod       time.Duration
 
+	// missingSince records when each resource, keyed by namespace/name, was
+	// first found orphaned.
 	missingSince map[string]time.Time
 	now          func() time.Time
 }
@@ -78,7 +83,7 @@ func (s *OrphanSweeper) Start(ctx context.Context) error {
 	}
 }
 
-// Sweep runs one pass over the service namespace.
+// Sweep runs one pass over the service namespace and every project namespace.
 func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	if s.missingSince == nil {
 		s.missingSince = map[string]time.Time{}
@@ -93,31 +98,87 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	}
 
 	c := s.Manager.GetLocalManager().GetClient()
+	seen := map[string]bool{}
+	var errs []error
+	// A namespace that cannot be listed leaves seen incomplete. The others
+	// are still swept, but pruning is skipped so the grace period of what it
+	// holds is not reset.
+	complete := true
+	for _, namespace := range CertificateNamespaces(s.CertificateNamespace, s.ProjectNamespaces) {
+		if err := s.sweepCertificates(ctx, namespace, seen, &errs, now(), grace); err != nil {
+			errs = append(errs, fmt.Errorf("listing namespace %s: %w", namespace, err))
+			complete = false
+		}
+	}
+
+	var delegationAnchors corev1.ConfigMapList
+	if err := c.List(ctx, &delegationAnchors, client.InNamespace(s.CertificateNamespace), client.HasLabels{DelegationAnchorLabel}); err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for i := range delegationAnchors.Items {
+		anchor := &delegationAnchors.Items[i]
+		key := sweepKey(anchor.Namespace, anchor.Name)
+		seen[key] = true
+		orphaned, err := s.namespaceMissing(ctx, anchor.Labels)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "checking delegation anchor", "anchor", anchor.Name)
+			continue
+		}
+		if !s.expired(key, orphaned, now(), grace) {
+			continue
+		}
+		if err := client.IgnoreNotFound(c.Delete(ctx, anchor)); err != nil {
+			log.FromContext(ctx).Error(err, "removing delegation anchor", "anchor", anchor.Name)
+			errs = append(errs, fmt.Errorf("deleting delegation anchor %s/%s: %w", anchor.Namespace, anchor.Name, err))
+			continue
+		}
+		delete(s.missingSince, key)
+		log.FromContext(ctx).Info("removed delegation anchor of a deleted namespace", "anchor", anchor.Name)
+	}
+
+	if complete {
+		for key := range s.missingSince {
+			if !seen[key] {
+				delete(s.missingSince, key)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func sweepKey(namespace, name string) string {
+	return namespace + "/" + name
+}
+
+// sweepCertificates removes orphaned Certificates, issued Secrets and anchors
+// in one namespace, marking every namespace/name it finds in seen. It returns
+// a listing error and adds removal errors to errs.
+func (s *OrphanSweeper) sweepCertificates(ctx context.Context, namespace string, seen map[string]bool, errs *[]error, now time.Time, grace time.Duration) error {
+	c := s.Manager.GetLocalManager().GetClient()
 	cm := c
 	selector := client.HasLabels{UpstreamUIDLabel}
-	cmSelector := []client.ListOption{client.InNamespace(s.CertificateNamespace), selector}
+	cmSelector := []client.ListOption{client.InNamespace(namespace), selector}
 	if s.CertManager != nil {
 		cm = s.CertManager.GetClient()
 		cmSelector = append(cmSelector, client.MatchingLabels{ManagedByLabel: managedBy})
 	}
 
 	owners := map[string]map[string]string{}
-	seen := map[string]bool{}
 	var certs cmv1.CertificateList
 	if err := cm.List(ctx, &certs, cmSelector...); err != nil {
 		return err
 	}
 	for i := range certs.Items {
 		owners[certs.Items[i].Name] = certs.Items[i].Labels
-		seen[certs.Items[i].Name] = true
+		seen[sweepKey(namespace, certs.Items[i].Name)] = true
 	}
 	var anchors corev1.ConfigMapList
-	if err := c.List(ctx, &anchors, client.InNamespace(s.CertificateNamespace), selector); err != nil {
+	if err := c.List(ctx, &anchors, client.InNamespace(namespace), selector); err != nil {
 		return err
 	}
 	for i := range anchors.Items {
 		owners[anchors.Items[i].Name] = anchors.Items[i].Labels
-		seen[anchors.Items[i].Name] = true
+		seen[sweepKey(namespace, anchors.Items[i].Name)] = true
 	}
 	var secrets corev1.SecretList
 	if err := cm.List(ctx, &secrets, cmSelector...); err != nil {
@@ -125,13 +186,12 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	}
 	for i := range secrets.Items {
 		name := strings.TrimSuffix(secrets.Items[i].Name, issuingSecretSuffix)
-		seen[name] = true
+		seen[sweepKey(namespace, name)] = true
 		if _, ok := owners[name]; !ok {
 			owners[name] = nil
 		}
 	}
 
-	var errs []error
 	for certName, labels := range owners {
 		orphaned := misnamed(certName, labels)
 		if !orphaned {
@@ -141,50 +201,22 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 				continue
 			}
 		}
-		if !s.expired(certName, orphaned, now(), grace) {
+		key := sweepKey(namespace, certName)
+		if !s.expired(key, orphaned, now, grace) {
 			continue
 		}
-		if err := deleteServiceResources(ctx, cm, c, s.CertificateNamespace, certName); err != nil {
+		if err := deleteServiceResources(ctx, cm, c, namespace, certName); err != nil {
 			log.FromContext(ctx).Error(err, "removing orphaned certificate", "certificate", certName)
-			errs = append(errs, fmt.Errorf("removing orphaned certificate %s: %w", certName, err))
+			*errs = append(*errs, fmt.Errorf("removing orphaned certificate %s/%s: %w", namespace, certName, err))
 			continue
 		}
 		if req, ok := upstreamRequest(labels); ok {
 			delegationUnconfirmedSeconds.DeleteLabelValues(string(req.ClusterName), req.Namespace, req.Name)
 		}
-		delete(s.missingSince, certName)
-		log.FromContext(ctx).Info("removed orphaned certificate", "certificate", certName)
+		delete(s.missingSince, key)
+		log.FromContext(ctx).Info("removed orphaned certificate", "namespace", namespace, "certificate", certName)
 	}
-	var delegationAnchors corev1.ConfigMapList
-	if err := c.List(ctx, &delegationAnchors, client.InNamespace(s.CertificateNamespace), client.HasLabels{DelegationAnchorLabel}); err != nil {
-		return err
-	}
-	for i := range delegationAnchors.Items {
-		anchor := &delegationAnchors.Items[i]
-		seen[anchor.Name] = true
-		orphaned, err := s.namespaceMissing(ctx, anchor.Labels)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "checking delegation anchor", "anchor", anchor.Name)
-			continue
-		}
-		if !s.expired(anchor.Name, orphaned, now(), grace) {
-			continue
-		}
-		if err := client.IgnoreNotFound(c.Delete(ctx, anchor)); err != nil {
-			log.FromContext(ctx).Error(err, "removing delegation anchor", "anchor", anchor.Name)
-			errs = append(errs, fmt.Errorf("deleting delegation anchor %s/%s: %w", anchor.Namespace, anchor.Name, err))
-			continue
-		}
-		delete(s.missingSince, anchor.Name)
-		log.FromContext(ctx).Info("removed delegation anchor of a deleted namespace", "anchor", anchor.Name)
-	}
-
-	for certName := range s.missingSince {
-		if !seen[certName] {
-			delete(s.missingSince, certName)
-		}
-	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func misnamed(certName string, labels map[string]string) bool {

@@ -45,14 +45,19 @@ const (
 	projectA         = "project-a"
 	projectB         = "project-b"
 	projectC         = "project-c"
+	// projectD keeps its service-side resources in projectNamespaceD.
+	projectD          = "project-d"
+	projectNamespaceD = "certificates-project-d"
 )
 
 var (
 	cfg        *rest.Config
 	k8sClient  client.Client
 	k8sClientB client.Client
+	k8sClientD client.Client
 	testEnv    *envtest.Environment
 	testEnvB   *envtest.Environment
+	testEnvD   *envtest.Environment
 	ctx        context.Context
 	cancel     context.CancelFunc
 	scheme     = runtime.NewScheme()
@@ -139,6 +144,7 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: serviceNamespace}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: projectNamespaceD}})).To(Succeed())
 
 	testEnvB = &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "base", "crd", "bases")},
@@ -149,14 +155,23 @@ var _ = BeforeSuite(func() {
 	k8sClientB, err = client.New(cfgB, client.Options{Scheme: scheme})
 	Expect(err).NotTo(HaveOccurred())
 
+	testEnvD = &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "base", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	cfgD, err := testEnvD.Start()
+	Expect(err).NotTo(HaveOccurred())
+	k8sClientD, err = client.New(cfgD, client.Options{Scheme: scheme})
+	Expect(err).NotTo(HaveOccurred())
+
 	provider := mcclusters.New()
-	for name, c := range map[string]*rest.Config{projectA: cfg, projectB: cfgB} {
+	for name, c := range map[string]*rest.Config{projectA: cfg, projectB: cfgB, projectD: cfgD} {
 		cl, err := cluster.New(c, func(o *cluster.Options) { o.Scheme = scheme })
 		Expect(err).NotTo(HaveOccurred())
 		Expect(provider.Add(ctx, multicluster.ClusterName(name), cl)).To(Succeed())
 	}
 
-	ns := map[string]cache.Config{serviceNamespace: {}}
+	ns := map[string]cache.Config{serviceNamespace: {}, projectNamespaceD: {}}
 	mcMgr, err = mcmanager.New(cfg, provider, ctrl.Options{
 		Scheme:  scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
@@ -172,6 +187,7 @@ var _ = BeforeSuite(func() {
 
 	Expect((&TLSCertificateReconciler{
 		CertificateNamespace:      serviceNamespace,
+		ProjectNamespaces:         map[multicluster.ClusterName]string{projectD: projectNamespaceD},
 		HTTP01ClusterIssuer:       http01Issuer,
 		DNS01ClusterIssuer:        dns01Issuer,
 		DNS01DelegationZone:       delegationZone,
@@ -261,6 +277,7 @@ var _ = AfterSuite(func() {
 	By("tearing down the test environment")
 	Expect(testEnv.Stop()).To(Succeed())
 	Expect(testEnvB.Stop()).To(Succeed())
+	Expect(testEnvD.Stop()).To(Succeed())
 	Expect(testEnvC.Stop()).To(Succeed())
 	Expect(testEnvCM.Stop()).To(Succeed())
 })

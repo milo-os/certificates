@@ -73,11 +73,18 @@ var knownConditions = []string{
 
 // TLSCertificateReconciler issues certificates for TLSCertificates in every
 // engaged project control plane. Each TLSCertificate is backed by a
-// cert-manager Certificate in CertificateNamespace on the cert-manager cluster,
-// which is CertManager when set and the local cluster otherwise. The issued key
-// pair stays on the cert-manager cluster and is never written to a project.
+// cert-manager Certificate on the cert-manager cluster, which is CertManager
+// when set and the local cluster otherwise, in the project's namespace from
+// ProjectNamespaces or else in CertificateNamespace. The issued key pair stays
+// on the cert-manager cluster and is never written to a project.
 type TLSCertificateReconciler struct {
 	CertificateNamespace string
+	// ProjectNamespaces gives a project its own namespace for its Certificates,
+	// issued key pairs and anchors. Delegation anchors stay in
+	// CertificateNamespace. Set a project's entry before it issues
+	// certificates: resources already stored in another namespace are not
+	// moved.
+	ProjectNamespaces    map[multicluster.ClusterName]string
 	HTTP01ClusterIssuer  string
 	DNS01ClusterIssuer   string
 	DNS01DelegationZone  string
@@ -96,6 +103,10 @@ type TLSCertificateReconciler struct {
 
 	mgr                mcmanager.Manager
 	skipNameValidation bool
+}
+
+func (r *TLSCertificateReconciler) namespaceFor(clusterName multicluster.ClusterName) string {
+	return certificateNamespace(r.CertificateNamespace, r.ProjectNamespaces, clusterName)
 }
 
 func (r *TLSCertificateReconciler) certManagerCluster() cluster.Cluster {
@@ -166,6 +177,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 	certName string,
 ) (ctrl.Result, error) {
 	cmClient := r.certManagerCluster().GetClient()
+	namespace := r.namespaceFor(clusterName)
 
 	mode := validation.ResolveIssuance(tc.Spec)
 	var conditions []metav1.Condition
@@ -181,7 +193,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 	}
 	result := ctrl.Result{RequeueAfter: r.resyncInterval()}
 
-	cert := &cmv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: certName, Namespace: r.CertificateNamespace}}
+	cert := &cmv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: certName, Namespace: namespace}}
 	if err := cmClient.Get(ctx, client.ObjectKeyFromObject(cert), cert); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("getting certificate %s: %w", certName, err)
@@ -197,7 +209,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 		return result, nil
 	}
 
-	anchor, err := r.ensureAnchor(ctx, clusterName, tc, certName)
+	anchor, err := r.ensureAnchor(ctx, clusterName, tc, namespace, certName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -258,10 +270,10 @@ func (r *TLSCertificateReconciler) computeStatus(
 	}
 
 	if issue {
-		if cert, err = r.ensureCertificate(ctx, clusterName, tc, certName, issuer); err != nil {
+		if cert, err = r.ensureCertificate(ctx, clusterName, tc, namespace, certName, issuer); err != nil {
 			return ctrl.Result{}, err
 		}
-		acmeErr, err := r.observeChallenges(ctx, tc, certName)
+		acmeErr, err := r.observeChallenges(ctx, tc, namespace, certName)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -274,7 +286,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 			"Issuance and renewal start once the DNS delegation records resolve.")
 	}
 
-	notAfter, err := r.syncIssued(ctx, tc, certName)
+	notAfter, err := r.syncIssued(ctx, tc, namespace, certName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -322,7 +334,7 @@ func (r *TLSCertificateReconciler) ensureCertificate(
 	ctx context.Context,
 	clusterName multicluster.ClusterName,
 	tc *certificatesv1alpha1.TLSCertificate,
-	certName, issuer string,
+	namespace, certName, issuer string,
 ) (*cmv1.Certificate, error) {
 	labels := serviceLabels(clusterName, tc)
 	dnsNames := make([]string, 0, len(tc.Spec.DNSNames))
@@ -330,7 +342,7 @@ func (r *TLSCertificateReconciler) ensureCertificate(
 		dnsNames = append(dnsNames, string(n))
 	}
 
-	cert := &cmv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: certName, Namespace: r.CertificateNamespace}}
+	cert := &cmv1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: certName, Namespace: namespace}}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.certManagerCluster().GetClient(), cert, func() error {
 		if !cert.CreationTimestamp.IsZero() && cert.Labels[UpstreamUIDLabel] != string(tc.UID) {
 			return fmt.Errorf("certificate %s belongs to another TLSCertificate", certName)
@@ -363,11 +375,11 @@ func (r *TLSCertificateReconciler) ensureCertificate(
 	return cert, nil
 }
 
-func (r *TLSCertificateReconciler) observeChallenges(ctx context.Context, tc *certificatesv1alpha1.TLSCertificate, certName string) (string, error) {
+func (r *TLSCertificateReconciler) observeChallenges(ctx context.Context, tc *certificatesv1alpha1.TLSCertificate, namespace, certName string) (string, error) {
 	cmClient := r.certManagerCluster().GetClient()
 
 	var orders acmev1.OrderList
-	if err := cmClient.List(ctx, &orders, client.InNamespace(r.CertificateNamespace)); err != nil {
+	if err := cmClient.List(ctx, &orders, client.InNamespace(namespace)); err != nil {
 		return "", fmt.Errorf("listing orders: %w", err)
 	}
 	orderUIDs := map[types.UID]bool{}
@@ -384,7 +396,7 @@ func (r *TLSCertificateReconciler) observeChallenges(ctx context.Context, tc *ce
 	}
 
 	var challenges acmev1.ChallengeList
-	if err := cmClient.List(ctx, &challenges, client.InNamespace(r.CertificateNamespace)); err != nil {
+	if err := cmClient.List(ctx, &challenges, client.InNamespace(namespace)); err != nil {
 		return "", fmt.Errorf("listing challenges: %w", err)
 	}
 
@@ -478,11 +490,11 @@ func certManagerCondition(cert *cmv1.Certificate, t cmv1.CertificateConditionTyp
 // requested name exactly, whose key matches, and that was issued after the
 // one already stored. Ordering by issue time lets an emergency re-key with a
 // shorter lifetime replace a compromised key straight away.
-func (r *TLSCertificateReconciler) storeIssued(ctx context.Context, tc *certificatesv1alpha1.TLSCertificate, certName string) (*corev1.Secret, error) {
+func (r *TLSCertificateReconciler) storeIssued(ctx context.Context, tc *certificatesv1alpha1.TLSCertificate, namespace, certName string) (*corev1.Secret, error) {
 	c := r.certManagerCluster().GetClient()
 
 	stored := &corev1.Secret{}
-	err := c.Get(ctx, types.NamespacedName{Namespace: r.CertificateNamespace, Name: certName}, stored)
+	err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: certName}, stored)
 	if client.IgnoreNotFound(err) != nil {
 		return nil, fmt.Errorf("getting stored secret: %w", err)
 	}
@@ -491,7 +503,7 @@ func (r *TLSCertificateReconciler) storeIssued(ctx context.Context, tc *certific
 	}
 
 	var issuing corev1.Secret
-	err = c.Get(ctx, types.NamespacedName{Namespace: r.CertificateNamespace, Name: issuingSecretName(certName)}, &issuing)
+	err = c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: issuingSecretName(certName)}, &issuing)
 	if client.IgnoreNotFound(err) != nil {
 		return nil, fmt.Errorf("getting issued secret: %w", err)
 	}
@@ -513,7 +525,7 @@ func (r *TLSCertificateReconciler) storeIssued(ctx context.Context, tc *certific
 
 	next := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: r.CertificateNamespace,
+			Namespace: namespace,
 			Name:      certName,
 			Labels:    map[string]string{UpstreamUIDLabel: string(tc.UID), ManagedByLabel: managedBy},
 		},
@@ -563,9 +575,9 @@ func sameNames(sans []string, names []certificatesv1alpha1.DNSName) bool {
 func (r *TLSCertificateReconciler) syncIssued(
 	ctx context.Context,
 	tc *certificatesv1alpha1.TLSCertificate,
-	certName string,
+	namespace, certName string,
 ) (*metav1.Time, error) {
-	stored, err := r.storeIssued(ctx, tc, certName)
+	stored, err := r.storeIssued(ctx, tc, namespace, certName)
 	if err != nil {
 		return nil, err
 	}
@@ -630,7 +642,7 @@ func (r *TLSCertificateReconciler) finalize(ctx context.Context, cl cluster.Clus
 	if !controllerutil.ContainsFinalizer(tc, tlsCertificateFinalizer) {
 		return nil
 	}
-	if err := deleteServiceResources(ctx, r.certManagerCluster().GetClient(), r.mgr.GetLocalManager().GetClient(), r.CertificateNamespace, certName); err != nil {
+	if err := deleteServiceResources(ctx, r.certManagerCluster().GetClient(), r.mgr.GetLocalManager().GetClient(), r.namespaceFor(clusterName), certName); err != nil {
 		return err
 	}
 	delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)

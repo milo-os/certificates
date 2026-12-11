@@ -67,8 +67,9 @@ control planes through Milo's multicluster-runtime provider and watches
   deleted;
 - an anchor ConfigMap recording delegation checks, a cert-manager
   `Certificate`, and the service's own copy of the issued key pair, all named
-  `tc-<sha256(uid)[:32]>` in `--certificate-namespace` and labelled with the
-  TLSCertificate's UID. cert-manager writes to `<name>-issuing`; the service
+  `tc-<sha256(uid)[:32]>` in the project's certificate namespace (see
+  [Project certificate namespaces](#project-certificate-namespaces)) and
+  labelled with the TLSCertificate's UID. cert-manager writes to `<name>-issuing`; the service
   copies each valid issuance into `<name>`, which nothing else owns. The
   Certificate and anchor also carry the upstream cluster, namespace and name;
   the Secrets do not, so edge propagation policies never select them.
@@ -93,15 +94,43 @@ hour, any service-side resource whose name is not derived from the UID it is
 labelled with. A project that is only
 disconnected is never swept.
 
+## Project certificate namespaces
+
+By default every project's Certificates, key pairs and anchors share
+`--certificate-namespace`, so a component that can read one stored key pair can
+read them all: the names derive from UIDs, which are not secret, and RBAC
+cannot narrow a grant to names it does not know in advance.
+
+`--project-certificate-namespace=<project>=<namespace>` gives one project a
+namespace of its own. A platform component that serves only that project's
+certificates then needs Secret read access in that namespace alone. Repeat the
+flag for each project. Each namespace belongs to one project and cannot be
+`--certificate-namespace`. `<project>` is the project's name, as Milo
+discovery names its control plane.
+
+- The namespace holds the project's cert-manager Certificates, Orders,
+  Challenges and issued Secrets on the cert-manager cluster, and its
+  per-certificate anchors on the local cluster. Create it on both. With a
+  separate cert-manager cluster the operator refuses to start while it is
+  missing there.
+- Delegation anchors stay in `--certificate-namespace`, so a project's DNS01
+  delegation targets do not change when it gets a namespace.
+- Set the mapping before the project issues certificates. Resources already
+  stored in another namespace are not moved: the project's TLSCertificates are
+  issued again in the new namespace, and the old resources, including their
+  key pairs, stay until removed by hand. Remove them, or whoever can read the
+  old namespace can still read those keys.
+
 ## Platform consumer contract
 
 This is an internal contract for platform components that serve the
 certificate, such as the network services operator, not part of the
-user-facing API. A component holding read access to Secrets in
-`--certificate-namespace` on the cert-manager cluster (`certManagerKubeconfigPath`,
+user-facing API. A component holding read access to Secrets in the project's
+certificate namespace on the cert-manager cluster (`certManagerKubeconfigPath`,
 or the service cluster when unset) finds the key pair at:
 
-- namespace: `--certificate-namespace` (`certificates-system` by default);
+- namespace: the project's namespace from `--project-certificate-namespace`,
+  or else `--certificate-namespace` (`certificates-system` by default);
 - name: `StoredSecretName(uid)` from `go.miloapis.com/certificates/api/v1alpha1`,
   which is `tc-` followed by the first 32 hex characters of the SHA-256 of the
   `TLSCertificate`'s UID.
@@ -116,6 +145,7 @@ renewal has replaced the key pair.
 | Flag | Default | Purpose |
 |------|---------|---------|
 | `--certificate-namespace` | `certificates-system` | Namespace holding the service-side Certificates and issued Secrets on the cert-manager cluster, and delegation tokens on the local cluster |
+| `--project-certificate-namespace` | none | `<project>=<namespace>`, repeatable. Keeps that project's Certificates, issued Secrets and anchors in a namespace of its own. See [Project certificate namespaces](#project-certificate-namespaces) |
 | `--http01-cluster-issuer` | empty | cert-manager ClusterIssuer for HTTP01. HTTP01 requests are not accepted when empty |
 | `--dns01-cluster-issuer` | empty | cert-manager ClusterIssuer for DNS01. It must follow CNAMEs (`cnameStrategy: Follow`) and be able to write only to the delegation zone |
 | `--dns01-delegation-zone` | empty | Zone the DNS01 issuer writes challenge records into. Required with `--dns01-cluster-issuer` |
@@ -179,6 +209,12 @@ needs, on the cert-manager cluster:
 The `cert-manager-cluster-rbac` component carries these as a Role and a
 ClusterRole for `certificates-system`; bind them to that identity.
 
+Each namespace given with `--project-certificate-namespace` needs the same
+grants as the certificate namespace: the Role on the cert-manager cluster, or
+on the service cluster when `certManagerKubeconfigPath` is unset,
+`configmaps` on the local cluster, and `namespaces` get on that namespace.
+Add them in the deployment overlay alongside the namespace.
+
 In each project control plane, and on the local cluster in `single` discovery
 mode, the service needs:
 
@@ -188,7 +224,7 @@ mode, the service needs:
 - `namespaces`: get, list, watch
 
 It has no access to Secrets in project control planes and never writes one.
-The key pair lives only in the certificate namespace on the cert-manager cluster,
+The key pair lives only in the project's certificate namespace on the cert-manager cluster,
 and the finalizer and the periodic sweep remove it with the `TLSCertificate`.
 
 ## Prerequisites

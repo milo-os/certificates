@@ -131,10 +131,8 @@ func TestCertManagerClusterUnsetKeepsLocalCluster(t *testing.T) {
 
 	objects := localCacheObjects([]string{"certificates-system", "certificates-project-a"}, false)
 	for _, obj := range []client.Object{&corev1.ConfigMap{}, &corev1.Secret{}, &cmv1.Certificate{}, &acmev1.Order{}, &acmev1.Challenge{}} {
-		for _, ns := range []string{"certificates-system", "certificates-project-a"} {
-			if !cachesType(objects, obj, ns) {
-				t.Errorf("local cache must scope %T to certificate namespace %s", obj, ns)
-			}
+		if !cachesType(objects, obj, "certificates-system", "certificates-project-a") {
+			t.Errorf("local cache must scope %T to exactly the certificate namespaces", obj)
 		}
 	}
 }
@@ -179,7 +177,7 @@ func TestCertManagerClusterSetMovesIssuanceOffTheLocalCache(t *testing.T) {
 		t.Error("delegation anchors must stay in the local cache")
 	}
 	for _, obj := range []client.Object{&corev1.Secret{}, &cmv1.Certificate{}, &acmev1.Order{}, &acmev1.Challenge{}} {
-		if cachesType(objects, obj, "") {
+		if cachesType(objects, obj) {
 			t.Errorf("local cache must not watch %T when cert-manager runs elsewhere", obj)
 		}
 	}
@@ -225,16 +223,25 @@ func TestRequireNamespace(t *testing.T) {
 	}
 }
 
-func cachesType(objects map[client.Object]cache.ByObject, want client.Object, namespace string) bool {
+// cachesType reports whether objects caches want, scoped to exactly
+// namespaces, or to anything when namespaces is empty.
+func cachesType(objects map[client.Object]cache.ByObject, want client.Object, namespaces ...string) bool {
 	for obj, by := range objects {
 		if reflect.TypeOf(obj) != reflect.TypeOf(want) {
 			continue
 		}
-		if namespace == "" {
+		if len(namespaces) == 0 {
 			return true
 		}
-		_, ok := by.Namespaces[namespace]
-		return ok && len(by.Namespaces) == 1
+		if len(by.Namespaces) != len(namespaces) {
+			return false
+		}
+		for _, ns := range namespaces {
+			if _, ok := by.Namespaces[ns]; !ok {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

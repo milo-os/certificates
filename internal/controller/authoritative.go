@@ -105,14 +105,21 @@ type nameserver struct {
 	addrs []string
 }
 
+// splitBudget divides the time a caller left for one lookup. A full lookup
+// keeps the 3s and 2s split; when the share is short, the fallback takes a
+// quarter of it and the authoritative walk the rest.
+func splitBudget(total time.Duration) (auth, fallback time.Duration) {
+	fallback = fallbackBudget
+	if total < dnsLookupTimeout {
+		fallback = min(fallbackBudget, max(total, 0)/4)
+	}
+	return min(authoritativeBudget, max(total-fallback, 0)), fallback
+}
+
 func (r *authoritativeResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
-	// Split whatever time the caller left: the fallback keeps up to
-	// fallbackBudget, or half when the caller's budget is short.
 	authBudget, fbBudget := authoritativeBudget, fallbackBudget
 	if deadline, ok := ctx.Deadline(); ok {
-		total := time.Until(deadline)
-		fbBudget = min(fallbackBudget, total/2)
-		authBudget = min(authoritativeBudget, total-fbBudget)
+		authBudget, fbBudget = splitBudget(time.Until(deadline))
 	}
 	authCtx, cancel := context.WithTimeout(ctx, authBudget)
 	cname, answered, err := r.lookupAuthoritative(authCtx, host)
@@ -150,8 +157,11 @@ func (r *authoritativeResolver) lookupAuthoritative(ctx context.Context, host st
 	if missing != nil {
 		return "", true, missing
 	}
-	// Nothing answered, so the cached servers may be stale.
-	r.cache.forget(normalizeDNSName(host))
+	// Nothing answered, so the cached servers may be stale. A timeout from the
+	// caller's budget says nothing about the servers.
+	if ctx.Err() == nil {
+		r.cache.forget(normalizeDNSName(host))
+	}
 	return "", false, nil
 }
 
@@ -168,16 +178,19 @@ func lookupAt(ctx context.Context, addr, host string) (string, error) {
 // followed a CNAME returns the target's servers, which are not authoritative
 // for it, so the check rejects it and the walk continues.
 //
-// A confirmed set is cached for serverCacheTTL under the host and under every
-// name the walk passed, so later checks skip discovery and confirmation.
+// A confirmed set is cached for serverCacheTTL under the host and under the
+// names the walk settled, so later checks skip discovery and confirmation.
 // Failed or uncertain walks are never cached.
 func (r *authoritativeResolver) authoritativeServers(ctx context.Context, host string) []nameserver {
 	host = normalizeDNSName(host)
-	if servers, ok := r.cache.get(host); ok {
+	if servers, _, ok := r.cache.get(host); ok {
 		return servers
 	}
 	name := host
-	walked := []string{host}
+	// settled lists the names the walk has proven are not zone cuts of their
+	// own. A name whose NS lookup failed is left out: an error does not show
+	// that no zone starts there.
+	settled := []string{host}
 	for {
 		_, parent, ok := strings.Cut(name, ".")
 		// A single label is a TLD; its servers are not where records live.
@@ -185,15 +198,17 @@ func (r *authoritativeResolver) authoritativeServers(ctx context.Context, host s
 			return nil
 		}
 		name = parent
-		if servers, ok := r.cache.get(name); ok {
-			r.cache.put(name, servers, walked...)
+		if servers, apex, ok := r.cache.get(name); ok {
+			r.cache.put(apex, servers, settled...)
 			return servers
 		}
-		walked = append(walked, name)
 		nss, err := r.fallback.LookupNS(ctx, name+".")
 		if err != nil || len(nss) == 0 {
 			if ctx.Err() != nil {
 				return nil
+			}
+			if err == nil {
+				settled = append(settled, name)
 			}
 			continue
 		}
@@ -203,9 +218,10 @@ func (r *authoritativeResolver) authoritativeServers(ctx context.Context, host s
 		}
 		switch r.confirmApex(ctx, name, servers) {
 		case apexConfirmed:
-			r.cache.put(name, servers, walked...)
+			r.cache.put(name, servers, append(settled, name)...)
 			return servers
 		case apexRejected:
+			settled = append(settled, name)
 			continue
 		default:
 			return nil

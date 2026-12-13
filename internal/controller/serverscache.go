@@ -46,21 +46,22 @@ func newServerCache(ttl time.Duration, max int, now func() time.Time) *serverCac
 	return &serverCache{ttl: ttl, max: max, now: now, entries: map[string]serverCacheEntry{}}
 }
 
-func (c *serverCache) get(name string) ([]nameserver, bool) {
+// get returns the servers cached for name and the apex they were confirmed for.
+func (c *serverCache) get(name string) ([]nameserver, string, bool) {
 	if c == nil {
-		return nil, false
+		return nil, "", false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[name]
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	if !c.now().Before(e.expires) {
 		delete(c.entries, name)
-		return nil, false
+		return nil, "", false
 	}
-	return e.servers, true
+	return e.servers, e.apex, true
 }
 
 // put stores servers, confirmed for apex, under each of names.

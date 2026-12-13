@@ -124,7 +124,7 @@ func TestServerCacheForgetsServersThatStopAnswering(t *testing.T) {
 	if got, problems := check(t, r, testRecord); got != delegationOK {
 		t.Fatalf("got state %d (%v), want OK from the fallback", got, problems)
 	}
-	if _, ok := r.cache.get(normalizeDNSName(testRecord)); ok {
+	if _, _, ok := r.cache.get(normalizeDNSName(testRecord)); ok {
 		t.Fatal("silent servers stayed cached")
 	}
 }
@@ -140,7 +140,7 @@ func TestServerCacheIsBounded(t *testing.T) {
 			t.Fatalf("cache grew to %d entries, max 4", len(c.entries))
 		}
 	}
-	if _, ok := c.get("name19.example.com"); !ok {
+	if _, _, ok := c.get("name19.example.com"); !ok {
 		t.Fatal("newest entry was evicted")
 	}
 }
@@ -202,5 +202,83 @@ func TestCheckBudgetBoundsManySlowNames(t *testing.T) {
 	}
 	if elapsed > budget+500*time.Millisecond {
 		t.Fatalf("check took %s, want within the %s budget", elapsed, budget)
+	}
+}
+
+func TestSplitBudget(t *testing.T) {
+	auth, fb := splitBudget(dnsLookupTimeout)
+	if auth != authoritativeBudget || fb != fallbackBudget {
+		t.Fatalf("full lookup split %s/%s, want %s/%s", auth, fb, authoritativeBudget, fallbackBudget)
+	}
+	auth, fb = splitBudget(1900 * time.Millisecond)
+	if fb != 475*time.Millisecond || auth != 1425*time.Millisecond {
+		t.Fatalf("short share split %s/%s, want 1.425s/475ms", auth, fb)
+	}
+	if auth, fb = splitBudget(-time.Second); auth != 0 || fb != 0 {
+		t.Fatalf("spent budget split %s/%s, want 0/0", auth, fb)
+	}
+}
+
+func TestWalkCachesOnlySettledNames(t *testing.T) {
+	const record = "_acme-challenge.www.sub.example.com"
+	host := normalizeDNSName(record)
+	child := startStubDNS(t, zone("sub.example.com", stubAnswers{record: cnameTo(testTarget)}))
+	recursive := startStubDNS(t, stubAnswers{
+		// The NS lookup for the middle name fails; it must not be cached.
+		"www.sub.example.com": rcode(dnsmessage.RCodeServerFailure),
+		"sub.example.com":     byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeNS: nsTo("ns.example.net")}),
+		"ns.example.net":      byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1")}),
+	})
+	r := delegated(t, recursive, byHost(map[string]string{"ns.example.net": child}))
+	r.cache = newServerCache(time.Minute, 16, nil)
+
+	if servers := r.authoritativeServers(context.Background(), record); len(servers) == 0 {
+		t.Fatal("walk found no servers")
+	}
+	if _, _, ok := r.cache.get("www.sub.example.com"); ok {
+		t.Fatal("name whose NS lookup errored was cached")
+	}
+	for _, name := range []string{host, "sub.example.com"} {
+		if _, _, ok := r.cache.get(name); !ok {
+			t.Fatalf("%s was not cached", name)
+		}
+	}
+}
+
+func TestForgetReachesEntriesMadeFromAncestorHits(t *testing.T) {
+	auth := startStubDNS(t, zone("example.com", stubAnswers{testRecord: cnameTo(testTarget)}))
+	recursive := recursiveFor(t, "ns1.example.net")
+	r := delegated(t, recursive, byHost(map[string]string{"ns1.example.net": auth}))
+	r.cache = newServerCache(time.Minute, 16, nil)
+
+	if len(r.authoritativeServers(context.Background(), testRecord)) == 0 {
+		t.Fatal("walk found no servers")
+	}
+	// The sibling walk hits the apex entry and stores its own entries.
+	if len(r.authoritativeServers(context.Background(), "_acme-challenge.other.example.com")) == 0 {
+		t.Fatal("sibling walk found no servers")
+	}
+	if _, apex, ok := r.cache.get("_acme-challenge.other.example.com"); !ok || apex != "example.com" {
+		t.Fatalf("sibling entry apex = %q (cached %v), want example.com", apex, ok)
+	}
+	r.cache.forget("_acme-challenge.other.example.com")
+	if n := len(r.cache.entries); n != 0 {
+		t.Fatalf("%d entries left for the apex after forget, want 0", n)
+	}
+}
+
+func TestCancelledLookupKeepsCachedServers(t *testing.T) {
+	r := delegated(t, startStubDNS(t, stubAnswers{}), byHost(nil))
+	r.cache = newServerCache(time.Minute, 16, nil)
+	host := normalizeDNSName(testRecord)
+	r.cache.put("example.com", []nameserver{{host: "ns", addrs: []string{"127.0.0.1:1"}}}, host, "example.com")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, answered, _ := r.lookupAuthoritative(ctx, testRecord); answered {
+		t.Fatal("cancelled lookup claimed an answer")
+	}
+	if _, _, ok := r.cache.get(host); !ok {
+		t.Fatal("a cancelled lookup evicted the cached servers")
 	}
 }

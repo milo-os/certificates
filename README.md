@@ -69,15 +69,12 @@ spec:
   bounded by 5 seconds: 3 for the authoritative servers and 2 reserved for the
   fallback. One certificate's check is bounded by 15 seconds across all of its
   names: each name gets an equal share of the time left, and a name whose share
-  is short still falls back to the configured resolver. A zone's confirmed
+  is short gets a quarter of it for the fallback resolver and the rest for the
+  authoritative servers. cert-manager's own recursive propagation check can
+  still delay issuance after this check passes. A zone's confirmed
   nameserver set is reused for 60 seconds (at most 1024 entries), so a newly
   delegated child zone or moved nameservers can take up to a minute to be
   noticed. Uncertain outcomes are never reused.
-- A passing delegation check is not the start of issuance. cert-manager runs
-  its own propagation check through a recursive resolver, and a negative
-  answer that resolver cached earlier can still delay issuance after the
-  authoritative check passes here, so issuance may not start within seconds
-  of the signal.
 - Renewal is suspended when delegation is definitively broken (the record
   does not exist, or points elsewhere) on three checks spanning at least 30
   minutes, and a good result resets the count. Timeouts, server failures and

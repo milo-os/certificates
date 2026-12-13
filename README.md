@@ -213,11 +213,26 @@ permission. Denial, review errors or loss of policy suspend the cert-manager
 Certificate; the stored key remains private. Periodic checks are not atomic with
 ACME. Suspension neither revokes an issued certificate nor closes a TLS session.
 
-Keep provisioning disabled until the deployed Milo API supports this review
-and the result agrees with real Project-scoped API authorization before and after
-grant withdrawal. Check cross-Project reads and writes separately. Do not grant
-cluster-wide review or impersonation as a substitute. Inventory legacy requests
-and plan explicit replacement before changing schemas; do not adopt them by name.
+The review is not cached: every reconcile of a managed certificate makes one
+review call per configured writer identity until one allows, and the controller
+requeues each managed certificate on the delegation recheck interval. Expect
+roughly one review per managed certificate per interval, plus one per watch
+event, against the Project API. A failed review reports why: an unavailable
+review, an evaluation error and a withdrawn writer carry different
+`Accepted=False` reasons and log levels, and all of them suspend issuance.
+
+Go/no-go before go-live, all of which must hold:
+
+- The service's credentials, and the reviewer kubeconfig, cannot impersonate
+  any user or group and cannot create cluster-wide reviews. Fail-closed review
+  depends on this; do not grant either as a substitute.
+- The deployed Milo API supports this review, and its answer agrees with real
+  Project-scoped API authorization both before and after the writer's grant is
+  withdrawn. Check cross-Project reads and writes separately.
+- Legacy requests are inventoried and explicitly replaced before any schema
+  change; do not adopt them by name.
+
+If any item fails, keep provisioning disabled.
 
 The caller publishes the exact challenge CNAME from `status.requiredDNSRecords`;
 the existing DNS01 issuer handles delegated TXT. No private key or issuance
@@ -228,6 +243,10 @@ namespace; label filtering is not an authorization boundary. No `list` or
 `watch` permission is needed for polling. `--certificate-namespace` selects the
 entire operator's issuance/storage namespace, not a managed-only subnamespace;
 do not deploy a second competing reconciler merely to isolate managed Secrets.
+Instead, give the managed Project its own namespace with
+`--project-certificate-namespace=<project>=<namespace>` and grant any
+namespace-wide Secret `get` only there, so it never reaches other tenants'
+Secrets.
 
 ## Flags
 
@@ -243,8 +262,8 @@ do not deploy a second competing reconciler merely to isolate managed Secrets.
 | `--managed-issuance-cluster-name` | empty | Exact Milo Project name in discovery and authenticated admission context |
 | `--managed-issuance-namespace` | empty | Namespace for managed TLSCertificates |
 | `--managed-issuance-domain-suffix` | empty | Canonical lowercase managed domain boundary |
-| `--managed-issuance-writer-identities` | empty | Exactly one authenticated writer username |
-| `--managed-issuance-writer-uid` | empty | Exact authenticated UID of the writer |
+| `--managed-issuance-writer-identities` | empty | Authenticated writer usernames; repeat the flag or use a comma list |
+| `--managed-issuance-writer-uid` | empty | Exact authenticated writer UIDs; repeat the flag or use a comma list. A writer may only create certificates bearing its own UID |
 | `--allowed-writer-identities` | `system:control@networking.datumapis.com` | Ordinary writer usernames. Empty disables ordinary identity checks, but not status or managed issuance checks |
 | `--service-identities` | empty | The service's usernames in project control planes. Only they may write status. Required when the webhook is enabled |
 | `--allowed-deleter-identities` | `system:control@platform.miloapis.com`, kube-system namespace-controller and generic-garbage-collector | Extra usernames allowed to delete a `TLSCertificate` and make metadata-only changes, such as removing finalizers: whatever deletes namespaces and collects garbage in project control planes. Milo's controller manager uses `system:control@platform.miloapis.com`. Preview environments use `control@platform.miloapis.com`, without the `system:` prefix, and must override this flag. The kube-system ServiceAccounts apply only to a stock kube-controller-manager |

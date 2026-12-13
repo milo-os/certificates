@@ -6,6 +6,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// DNSRecordsPublishedAnnotation is set by a client on a TLSCertificate to tell
+// the service that the records in status.requiredDNSRecords are now published.
+// The service checks delegation as soon as the value changes instead of
+// waiting for its periodic recheck. Set a new value each time the records are
+// published or changed, for example a timestamp or the resourceVersion of the
+// client's own record. The service never reads the value as anything but an
+// opaque token.
+const DNSRecordsPublishedAnnotation = "certificates.miloapis.com/dns-records-published"
+
 // IssuanceMode selects how the certificate authority validates control of the
 // requested names.
 // +kubebuilder:validation:Enum=Auto;HTTP01;DNS01

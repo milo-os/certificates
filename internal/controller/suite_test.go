@@ -45,6 +45,7 @@ const (
 	projectA         = "project-a"
 	projectB         = "project-b"
 	projectC         = "project-c"
+	projectE         = "project-e"
 	// projectD keeps its service-side resources in projectNamespaceD.
 	projectD          = "project-d"
 	projectNamespaceD = "certificates-project-d"
@@ -64,6 +65,12 @@ var (
 	resolver   = &fakeResolver{records: map[string]string{}, transient: map[string]bool{}}
 	mcMgr      mcmanager.Manager
 
+	// The slow-recheck controller has hour-long intervals, so only watch
+	// events and the post-signal schedule can make it look again.
+	testEnvE    *envtest.Environment
+	k8sClientE  client.Client
+	slowResolver = &fakeResolver{records: map[string]string{}, transient: map[string]bool{}}
+
 	testEnvC         *envtest.Environment
 	testEnvCM        *envtest.Environment
 	k8sClientC       client.Client
@@ -76,12 +83,24 @@ type fakeResolver struct {
 	mu        sync.Mutex
 	records   map[string]string
 	transient map[string]bool
+	calls     map[string]int
+}
+
+// lookups reports how many times host has been looked up.
+func (f *fakeResolver) lookups(host string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[host]
 }
 
 func (f *fakeResolver) LookupCNAME(_ context.Context, host string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	host = strings.TrimSuffix(host, ".")
+	if f.calls == nil {
+		f.calls = map[string]int{}
+	}
+	f.calls[host]++
 	if f.transient[host] {
 		return "", &net.DNSError{Err: "i/o timeout", Name: host, IsTimeout: true}
 	}
@@ -206,7 +225,60 @@ var _ = BeforeSuite(func() {
 	}()
 
 	startSeparateCertManager()
+	startSlowRecheckController()
 })
+
+func startSlowRecheckController() {
+	testEnvE = &envtest.Environment{
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "base", "crd", "bases"),
+			filepath.Join("testdata", "crds"),
+		},
+		ErrorIfCRDPathMissing: true,
+	}
+	cfgE, err := testEnvE.Start()
+	Expect(err).NotTo(HaveOccurred())
+	k8sClientE, err = client.New(cfgE, client.Options{Scheme: scheme})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(k8sClientE.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: serviceNamespace}})).To(Succeed())
+
+	provider := mcclusters.New()
+	cl, err := cluster.New(cfgE, func(o *cluster.Options) { o.Scheme = scheme })
+	Expect(err).NotTo(HaveOccurred())
+	Expect(provider.Add(ctx, multicluster.ClusterName(projectE), cl)).To(Succeed())
+
+	ns := map[string]cache.Config{serviceNamespace: {}}
+	mgr, err := mcmanager.New(cfgE, provider, ctrl.Options{
+		Scheme:  scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			&corev1.Secret{}:    {Namespaces: ns},
+			&corev1.ConfigMap{}: {Namespaces: ns},
+			&cmv1.Certificate{}: {Namespaces: ns},
+			&acmev1.Order{}:     {Namespaces: ns},
+			&acmev1.Challenge{}: {Namespaces: ns},
+		}},
+	})
+	Expect(err).NotTo(HaveOccurred())
+
+	Expect((&TLSCertificateReconciler{
+		CertificateNamespace:      serviceNamespace,
+		HTTP01ClusterIssuer:       http01Issuer,
+		DNS01ClusterIssuer:        dns01Issuer,
+		DNS01DelegationZone:       delegationZone,
+		MaxConcurrentReconciles:   2,
+		Resolver:                  slowResolver,
+		DelegationRecheckInterval: time.Hour,
+		DelegatedRecheckInterval:  time.Hour,
+		ResyncInterval:            time.Hour,
+		skipNameValidation:        true,
+	}).SetupWithManager(mgr)).To(Succeed())
+
+	go func() {
+		defer GinkgoRecover()
+		Expect(mgr.Start(ctx)).To(Succeed())
+	}()
+}
 
 func startSeparateCertManager() {
 	testEnvC = &envtest.Environment{
@@ -280,4 +352,5 @@ var _ = AfterSuite(func() {
 	Expect(testEnvD.Stop()).To(Succeed())
 	Expect(testEnvC.Stop()).To(Succeed())
 	Expect(testEnvCM.Stop()).To(Succeed())
+	Expect(testEnvE.Stop()).To(Succeed())
 })

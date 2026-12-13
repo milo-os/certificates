@@ -632,6 +632,66 @@ var _ = Describe("TLSCertificate reconciler", func() {
 	})
 })
 
+var _ = Describe("DNS01 delegation checks without periodic rechecks", func() {
+	const host = "_acme-challenge.fast.example.com"
+	var (
+		ns string
+		tc *certificatesv1alpha1.TLSCertificate
+	)
+
+	BeforeEach(func() {
+		ns = newProjectNamespace(k8sClientE)
+		tc = newTLSCertificate(ns, "fast", certificatesv1alpha1.IssuanceModeDNS01, "*.fast.example.com", "fast.example.com")
+		Expect(k8sClientE.Create(ctx, tc)).To(Succeed())
+		DeferCleanup(func() { slowResolver.remove(host) })
+	})
+
+	It("checks again soon after the client signals publication, and starts issuing once the record resolves", func() {
+		By("waiting for the first check and the target")
+		Eventually(getFrom(k8sClientE, tc)).Should(And(
+			HaveField("Status.RequiredDNSRecords", HaveLen(1)),
+			hasCondition(certificatesv1alpha1.ConditionDNSDelegationReady, metav1.ConditionFalse, "CNAMENotFound"),
+		))
+		target := getFrom(k8sClientE, tc)(Default).Status.DelegationTarget
+		Consistently(func() int { return slowResolver.lookups(host) }, 1500*time.Millisecond).Should(Equal(slowResolver.lookups(host)),
+			"nothing may look again without a signal")
+		before := slowResolver.lookups(host)
+
+		By("signalling publication while the record is still missing")
+		Eventually(func() error {
+			cur := getFrom(k8sClientE, tc)(Default)
+			patch := client.MergeFrom(cur.DeepCopy())
+			cur.Annotations = map[string]string{certificatesv1alpha1.DNSRecordsPublishedAnnotation: "1"}
+			return k8sClientE.Patch(ctx, cur, patch)
+		}).Should(Succeed())
+		Eventually(func() int { return slowResolver.lookups(host) }).WithTimeout(4*time.Second).Should(BeNumerically(">=", before+2),
+			"one check on the event and one from the post-signal schedule")
+
+		By("issuing once the record resolves, without waiting for the hour-long recheck")
+		slowResolver.set(host, target)
+		Eventually(getFrom(k8sClientE, tc)).WithTimeout(10 * time.Second).Should(
+			hasCondition(certificatesv1alpha1.ConditionDNSDelegationReady, metav1.ConditionTrue, "CNAMEResolved"))
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClientE.Get(ctx, types.NamespacedName{Namespace: serviceNamespace, Name: certNameFor(tc)}, &cmv1.Certificate{}))
+		}).Should(BeFalse())
+	})
+
+	It("does not reconcile for a status-only update", func() {
+		Eventually(getFrom(k8sClientE, tc)).Should(HaveField("Status.RequiredDNSRecords", HaveLen(1)))
+		settled := slowResolver.lookups(host)
+		Consistently(func() int { return slowResolver.lookups(host) }, time.Second).Should(Equal(settled))
+
+		Eventually(func() error {
+			cur := getFrom(k8sClientE, tc)(Default)
+			cur.Status.DelegationTarget = "someone-else." + delegationZone
+			return k8sClientE.Status().Update(ctx, cur)
+		}).Should(Succeed())
+		Consistently(func() int { return slowResolver.lookups(host) }, 2*time.Second).Should(Equal(settled))
+		Expect(getFrom(k8sClientE, tc)(Default).Status.DelegationTarget).To(Equal("someone-else."+delegationZone),
+			"a reconcile would have restored the target")
+	})
+})
+
 var _ = Describe("OrphanSweeper", func() {
 	orphanCertificateNamed := func(name, uid, cluster string) *cmv1.Certificate {
 		cert := &cmv1.Certificate{

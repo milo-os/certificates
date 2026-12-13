@@ -37,6 +37,37 @@ spec:
   CNAME resolves to its exact target. Each CNAME must point directly at the
   target. A chain of CNAMEs is not followed, because the check compares only
   the first hop.
+  After publishing the records, set the annotation
+  `certificates.miloapis.com/dns-records-published` on the TLSCertificate to a
+  new value each time you publish or change them (a timestamp, or the
+  resourceVersion of your own record). The value is an opaque token. The
+  service then checks delegation right away and, if the records do not
+  resolve yet, again 2, 6 and 14 seconds after it first saw that value, to
+  cover nameservers that lag the write. The service records the last value it
+  acted on on the certificate's anchor, so a restart or leader change does not
+  replay the schedule for a value it has already handled. At most one value
+  every 10 seconds starts that schedule: a value set sooner than 10 seconds
+  after the last accepted one is recorded but waits for the normal recheck,
+  or for the next value set after the interval. Removing the annotation does not reset the interval. The limit
+  applies only to this follow-up schedule: every new value still causes one
+  reconcile and one delegation check. Clients that never
+  set the annotation still work: the service rechecks every minute until the
+  records resolve.
+- Delegation is checked against the authoritative nameservers of the name's
+  zone, which are found by walking up from the name and confirmed with the
+  zone's SOA record, so a resolver's cached NXDOMAIN cannot hide a record that
+  was just published. A record counts as present when any of those servers has
+  it and as missing only when every server that answers says so. The operator
+  needs egress to public nameservers on UDP and TCP port 53 for this.
+  Addresses in private, loopback, link-local, carrier-grade NAT, documentation
+  and transition ranges are never queried. When no authoritative server can be
+  reached, for example because that egress is blocked, or none can be found,
+  or their answers cannot settle where the zone starts (no authoritative
+  flag, SERVFAIL, REFUSED), or the lookup times out,
+  the check falls back to the resolver set with `--dns-resolver-address`, or
+  to the system resolvers, and then sees that resolver's cache. Each lookup is
+  bounded by 5 seconds: 3 for the authoritative servers and 2 reserved for the
+  fallback.
 - Renewal is suspended when delegation is definitively broken (the record
   does not exist, or points elsewhere) on three checks spanning at least 30
   minutes, and a good result resets the count. Timeouts, server failures and

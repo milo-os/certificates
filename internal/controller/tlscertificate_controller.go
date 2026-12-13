@@ -238,6 +238,16 @@ func (r *TLSCertificateReconciler) computeStatus(
 			tc.Status.DelegationTarget = tc.Status.RequiredDNSRecords[0].Content
 		}
 
+		// A client that has published the records says so through an
+		// annotation. Right after that, a failed check is probably the
+		// authoritative servers catching up, so look again soon.
+		sinceSignal, signalled, changed := observePublication(anchor, tc.Annotations[certificatesv1alpha1.DNSRecordsPublishedAnnotation], time.Now())
+		if changed {
+			if err := r.mgr.GetLocalManager().GetClient().Update(ctx, anchor); err != nil {
+				return ctrl.Result{}, fmt.Errorf("recording publication signal on %s: %w", anchor.Name, err)
+			}
+		}
+
 		state, problems := checkDelegation(ctx, r.Resolver, tc.Status.RequiredDNSRecords)
 		suspend, unconfirmed, err := r.recordDelegation(ctx, anchor, state)
 		if err != nil {
@@ -264,7 +274,17 @@ func (r *TLSCertificateReconciler) computeStatus(
 				truncate("Publish the records in status.requiredDNSRecords: "+strings.Join(problems, "; ")))
 			result.RequeueAfter = r.delegationRecheckInterval()
 		}
+		if signalled && state != delegationOK {
+			if wait, ok := nextPostSignalCheck(sinceSignal); ok {
+				result.RequeueAfter = min(result.RequeueAfter, wait)
+			}
+		}
 	} else {
+		if clearPublication(anchor) {
+			if err := r.mgr.GetLocalManager().GetClient().Update(ctx, anchor); err != nil {
+				return ctrl.Result{}, fmt.Errorf("clearing publication signal on %s: %w", anchor.Name, err)
+			}
+		}
 		apimeta.RemoveStatusCondition(&tc.Status.Conditions, certificatesv1alpha1.ConditionDNSDelegationReady)
 		delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
 	}
@@ -752,7 +772,7 @@ func (r *TLSCertificateReconciler) SetupWithManager(mgr mcmanager.Manager) error
 	}
 
 	return mcbuilder.ControllerManagedBy(mgr).
-		For(&certificatesv1alpha1.TLSCertificate{}).
+		For(&certificatesv1alpha1.TLSCertificate{}, mcbuilder.WithPredicates(tlsCertificateChanged())).
 		WithOptions(opts).
 		WatchesRawSource(milosource.MustNewClusterSource(
 			certManager,

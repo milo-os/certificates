@@ -275,7 +275,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				DNS01ClusterIssuer:      issuance.dns01ClusterIssuer,
 				DNS01DelegationZone:     issuance.dns01DelegationZone,
 				DeniedDomainSuffixes:    issuance.deniedDomainSuffixes,
-				Resolver:                controller.NewResolver(issuance.dnsResolverAddress),
+				Resolver:                controller.NewAuthoritativeResolver(issuance.dnsResolverAddress),
 				MaxConcurrentReconciles: issuance.maxConcurrent,
 				MaxUnconfirmed:          issuance.maxUnconfirmed,
 				CertManager:             certManager,
@@ -356,7 +356,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 		"How long DNS01 renewal continues while delegation lookups keep failing without a definitive answer. Alert on certificates_dns01_delegation_unconfirmed_seconds well before this.")
 	cmd.Flags().IntVar(&issuance.maxConcurrent, "max-concurrent-reconciles", 8, "Number of TLSCertificates reconciled in parallel.")
 	cmd.Flags().StringVar(&issuance.dnsResolverAddress, "dns-resolver-address", "",
-		"host:port of the DNS server used to check DNS01 delegation. Uses the system resolvers when empty.")
+		"host:port of the DNS server used to find the authoritative nameservers that DNS01 delegation is checked against, and to check when they cannot be reached. Checking them needs egress to public nameservers on UDP and TCP port 53; when that is blocked the check falls back to this server and sees its cache. Uses the system resolvers when empty.")
 
 	zapFlags := flag.NewFlagSet("zap", flag.ContinueOnError)
 	opts.BindFlags(zapFlags)

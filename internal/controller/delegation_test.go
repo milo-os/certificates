@@ -81,18 +81,31 @@ func TestUnknownSuspendsOnlyAfterMaxUnconfirmed(t *testing.T) {
 }
 
 type stubDNSServer struct {
-	conn    net.PacketConn
-	answers map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode
+	conn net.PacketConn
+	// notAuthoritative leaves the AA bit off, as servers that are not
+	// authoritative, or referrals, do.
+	notAuthoritative bool
+	answers          map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode
 }
 
 func startStubDNS(t *testing.T, answers map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode) string {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return startStubDNSOn(t, "127.0.0.1:0", answers)
+}
+
+func startStubDNSOn(t *testing.T, listen string, answers map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode) string {
+	t.Helper()
+	return startStub(t, listen, false, answers)
+}
+
+func startStub(t *testing.T, listen string, notAuthoritative bool, answers map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", listen)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot listen on %s: %v", listen, err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	s := &stubDNSServer{conn: conn, answers: answers}
+	s := &stubDNSServer{conn: conn, answers: answers, notAuthoritative: notAuthoritative}
 	go s.serve()
 	return conn.LocalAddr().String()
 }
@@ -117,7 +130,7 @@ func (s *stubDNSServer) serve() {
 		answer, ok := s.answers[name]
 
 		rcode := dnsmessage.RCodeNameError
-		resp := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, Authoritative: true, RecursionAvailable: true})
+		resp := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, Authoritative: !s.notAuthoritative, RecursionAvailable: true})
 		resp.EnableCompression()
 		_ = resp.StartQuestions()
 		_ = resp.Question(q)

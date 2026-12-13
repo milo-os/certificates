@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	acmev1 "github.com/cert-manager/cert-manager/pkg/apis/acme/v1"
@@ -88,7 +89,8 @@ func TestManagedIssuanceFlags(t *testing.T) {
 	if err := flags.validate(); err == nil {
 		t.Fatal("partial managed configuration accepted")
 	}
-	flags.managedIssuance = managedissuance.Authorizer{WriterUIDs: []string{"writer-uid"}, ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.com", WriterIdentities: []string{"system:managed-writer@example.com"}}
+	flags.managedIssuance = managedissuance.Authorizer{ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.com"}
+	flags.managedWriters = []string{"system:managed-writer@example.com=writer-uid"}
 	if err := flags.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -271,20 +273,29 @@ func cachesType(objects map[client.Object]cache.ByObject, want client.Object, na
 	return false
 }
 
-func TestManagedIssuanceWriterFlagsAcceptSeveralValues(t *testing.T) {
+func TestManagedIssuanceWriterFlags(t *testing.T) {
 	base := []string{"--server-config=config.yaml", "--managed-issuance-kubeconfig=reader.yaml", "--managed-issuance-cluster-name=project", "--managed-issuance-namespace=connect", "--managed-issuance-domain-suffix=connect.example.com"}
+	pair := func(identity, uid string) managedissuance.Writer {
+		return managedissuance.Writer{Identity: identity, UID: uid}
+	}
 	for _, tt := range []struct {
-		name         string
-		args         []string
-		identities   []string
-		uids         []string
-		wantValidate bool
+		name    string
+		args    []string
+		want    []managedissuance.Writer
+		wantErr string
 	}{
-		{name: "singular", args: []string{"--managed-issuance-writer-identities=a@example.com", "--managed-issuance-writer-uid=uid-a"}, identities: []string{"a@example.com"}, uids: []string{"uid-a"}, wantValidate: true},
-		{name: "repeated", args: []string{"--managed-issuance-writer-identities=a@example.com", "--managed-issuance-writer-identities=b@example.com", "--managed-issuance-writer-uid=uid-a", "--managed-issuance-writer-uid=uid-b"}, identities: []string{"a@example.com", "b@example.com"}, uids: []string{"uid-a", "uid-b"}, wantValidate: true},
-		{name: "comma list", args: []string{"--managed-issuance-writer-identities=a@example.com,b@example.com", "--managed-issuance-writer-uid=uid-a,uid-b"}, identities: []string{"a@example.com", "b@example.com"}, uids: []string{"uid-a", "uid-b"}, wantValidate: true},
-		{name: "blank uid", args: []string{"--managed-issuance-writer-identities=a@example.com", "--managed-issuance-writer-uid=uid-a, "}, identities: []string{"a@example.com"}, uids: []string{"uid-a", " "}},
-		{name: "no uid", args: []string{"--managed-issuance-writer-identities=a@example.com"}, identities: []string{"a@example.com"}},
+		{name: "one pair", args: []string{"--managed-issuance-writer=a@example.com=uid-a"}, want: []managedissuance.Writer{pair("a@example.com", "uid-a")}},
+		{name: "repeated pairs", args: []string{"--managed-issuance-writer=a@example.com=uid-a", "--managed-issuance-writer=b@example.com=uid-b"}, want: []managedissuance.Writer{pair("a@example.com", "uid-a"), pair("b@example.com", "uid-b")}},
+		{name: "legacy singular", args: []string{"--managed-issuance-writer-identities=a@example.com", "--managed-issuance-writer-uid=uid-a"}, want: []managedissuance.Writer{pair("a@example.com", "uid-a")}},
+		{name: "legacy several identities", args: []string{"--managed-issuance-writer-identities=a@example.com,b@example.com", "--managed-issuance-writer-uid=uid-a"}, wantErr: "--managed-issuance-writer="},
+		{name: "legacy several uids", args: []string{"--managed-issuance-writer-identities=a@example.com", "--managed-issuance-writer-uid=uid-a", "--managed-issuance-writer-uid=uid-b"}, wantErr: "--managed-issuance-writer="},
+		{name: "legacy identity without uid", args: []string{"--managed-issuance-writer-identities=a@example.com"}, wantErr: "required together"},
+		{name: "mixed old and new", args: []string{"--managed-issuance-writer=a@example.com=uid-a", "--managed-issuance-writer-uid=uid-b"}, wantErr: "cannot be combined"},
+		{name: "duplicate identity", args: []string{"--managed-issuance-writer=a@example.com=uid-a", "--managed-issuance-writer=a@example.com=uid-b"}, wantErr: "listed twice"},
+		{name: "duplicate uid", args: []string{"--managed-issuance-writer=a@example.com=uid-a", "--managed-issuance-writer=b@example.com=uid-a"}, wantErr: "listed twice"},
+		{name: "missing uid", args: []string{"--managed-issuance-writer=a@example.com"}, wantErr: "<identity>=<uid>"},
+		{name: "empty uid", args: []string{"--managed-issuance-writer=a@example.com="}, wantErr: "must not be empty"},
+		{name: "no writers", args: nil, wantErr: "required together"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var captured issuanceFlags
@@ -292,26 +303,32 @@ func TestManagedIssuanceWriterFlagsAcceptSeveralValues(t *testing.T) {
 			if err := command.Flags().Parse(append(slices.Clone(base), tt.args...)); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"managed-issuance-writer-identities", "managed-issuance-writer-uid"} {
-				if command.Flags().Lookup(name) == nil {
-					t.Fatalf("missing flag %s", name)
+			get := func(name string) []string {
+				v, err := command.Flags().GetStringArray(name)
+				if err != nil {
+					v, err = command.Flags().GetStringSlice(name)
 				}
-			}
-			identities, err := command.Flags().GetStringSlice("managed-issuance-writer-identities")
-			if err != nil {
-				t.Fatal(err)
-			}
-			uids, err := command.Flags().GetStringSlice("managed-issuance-writer-uid")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(identities, tt.identities) || !slices.Equal(uids, tt.uids) {
-				t.Fatalf("identities %q uids %q", identities, uids)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return v
 			}
 			captured = issuanceFlags{certificateNamespace: "certificates-system", dns01ClusterIssuer: "dns01", dns01DelegationZone: "acme.example.net", managedIssuanceKubeconfig: "reader.yaml",
-				managedIssuance: managedissuance.Authorizer{ClusterName: "project", Namespace: "connect", DomainSuffix: "connect.example.com", WriterIdentities: identities, WriterUIDs: uids}}
-			if err := captured.validate(); (err == nil) != tt.wantValidate {
-				t.Fatalf("validate: %v, want ok=%v", err, tt.wantValidate)
+				managedIssuance: managedissuance.Authorizer{ClusterName: "project", Namespace: "connect", DomainSuffix: "connect.example.com"},
+				managedWriters:  get("managed-issuance-writer"), legacyWriterIdentities: get("managed-issuance-writer-identities"), legacyWriterUIDs: get("managed-issuance-writer-uid")}
+			err := captured.validate()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("validate: %v, want error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := captured.writers()
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Fatalf("writers %v, %v; want %v", got, err, tt.want)
 			}
 		})
 	}

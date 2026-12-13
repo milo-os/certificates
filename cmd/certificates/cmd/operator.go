@@ -67,6 +67,9 @@ func init() {
 type issuanceFlags struct {
 	managedIssuanceKubeconfig string
 	managedIssuance           managedissuance.Authorizer
+	managedWriters            []string
+	legacyWriterIdentities    []string
+	legacyWriterUIDs          []string
 	certificateNamespace      string
 	projectNamespaces         []string
 	http01ClusterIssuer       string
@@ -119,8 +122,12 @@ func (f issuanceFlags) projects() (map[multicluster.ClusterName]string, error) {
 
 func (f issuanceFlags) validate() error {
 	managed := f.managedIssuance
-	if f.managedIssuanceKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(managed.WriterIdentities) != 0 || len(managed.WriterUIDs) != 0 {
-		if f.managedIssuanceKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(managed.WriterIdentities) == 0 || len(managed.WriterUIDs) == 0 {
+	writers, err := f.writers()
+	if err != nil {
+		return err
+	}
+	if f.managedIssuanceKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(f.managedWriters) != 0 || len(f.legacyWriterIdentities) != 0 || len(f.legacyWriterUIDs) != 0 {
+		if f.managedIssuanceKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(writers) == 0 {
 			return errors.New("all --managed-issuance-* flags are required together")
 		}
 		if f.dns01ClusterIssuer == "" || f.dns01DelegationZone == "" {
@@ -131,16 +138,6 @@ func (f issuanceFlags) validate() error {
 		}
 		if len(kvalidation.IsDNS1123Label(managed.Namespace)) != 0 {
 			return errors.New("managed service namespace must be a valid namespace name")
-		}
-		for _, identity := range managed.WriterIdentities {
-			if strings.TrimSpace(identity) == "" {
-				return errors.New("managed service writer identities must not be empty")
-			}
-		}
-		for _, uid := range managed.WriterUIDs {
-			if strings.TrimSpace(uid) == "" {
-				return errors.New("managed service writer UIDs must not be empty")
-			}
 		}
 	}
 	if f.certificateNamespace == "" {
@@ -396,8 +393,9 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.managedIssuance.ClusterName, "managed-issuance-cluster-name", "", "Exact trusted service Project name in Milo discovery and admission context.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.Namespace, "managed-issuance-namespace", "", "Trusted service Project namespace.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.DomainSuffix, "managed-issuance-domain-suffix", "", "Managed service hostname boundary; live writer authorization is also required.")
-	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterIdentities, "managed-issuance-writer-identities", nil, "Exact usernames permitted to request managed service certificates. Repeat the flag or pass a comma-separated list for several writers.")
-	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterUIDs, "managed-issuance-writer-uid", nil, "Exact authenticated UID of a dedicated service Project writer. Repeat the flag or pass a comma-separated list for several writers.")
+	cmd.Flags().StringArrayVar(&issuance.managedWriters, "managed-issuance-writer", nil, "Dedicated service Project writer as <identity>=<uid>: the exact authenticated username and the UID it authenticates with, always used together. Repeat the flag for several writers.")
+	cmd.Flags().StringSliceVar(&issuance.legacyWriterIdentities, "managed-issuance-writer-identities", nil, "Deprecated: use --managed-issuance-writer. Accepts exactly one username, paired with --managed-issuance-writer-uid.")
+	cmd.Flags().StringSliceVar(&issuance.legacyWriterUIDs, "managed-issuance-writer-uid", nil, "Deprecated: use --managed-issuance-writer. Accepts exactly one UID, paired with --managed-issuance-writer-identities.")
 
 	zapFlags := flag.NewFlagSet("zap", flag.ContinueOnError)
 	opts.BindFlags(zapFlags)
@@ -419,7 +417,12 @@ func (f issuanceFlags) managedAuthorizer() (*managedissuance.Authorizer, error) 
 	if err != nil {
 		return nil, errors.New("creating managed service authorization reviewer failed")
 	}
+	writers, err := f.writers()
+	if err != nil {
+		return nil, err
+	}
 	authorizer := f.managedIssuance
+	authorizer.Writers = writers
 
 	authorizer.Reviews = reader
 	authorizer.DelegationZone = f.dns01DelegationZone
@@ -560,4 +563,48 @@ func ignoreCanceled(err error) error {
 		return nil
 	}
 	return err
+}
+
+// writers resolves the writer flags into explicit identity and UID pairs.
+// --managed-issuance-writer is the form for any number of writers. The two
+// deprecated flags still work, but only for one writer, so they can only ever
+// describe one pair; several values on them could not say which UID belongs to
+// which identity.
+func (f issuanceFlags) writers() ([]managedissuance.Writer, error) {
+	legacy := len(f.legacyWriterIdentities) != 0 || len(f.legacyWriterUIDs) != 0
+	var writers []managedissuance.Writer
+	switch {
+	case len(f.managedWriters) != 0 && legacy:
+		return nil, errors.New("--managed-issuance-writer cannot be combined with --managed-issuance-writer-identities or --managed-issuance-writer-uid")
+	case legacy:
+		if len(f.legacyWriterIdentities) > 1 || len(f.legacyWriterUIDs) > 1 {
+			return nil, errors.New("--managed-issuance-writer-identities and --managed-issuance-writer-uid accept exactly one value each; use --managed-issuance-writer=<identity>=<uid> once per writer")
+		}
+		if len(f.legacyWriterIdentities) != 1 || len(f.legacyWriterUIDs) != 1 {
+			return nil, errors.New("--managed-issuance-writer-identities and --managed-issuance-writer-uid are required together")
+		}
+		writers = append(writers, managedissuance.Writer{Identity: f.legacyWriterIdentities[0], UID: f.legacyWriterUIDs[0]})
+	default:
+		for _, value := range f.managedWriters {
+			i := strings.LastIndex(value, "=")
+			if i < 0 {
+				return nil, fmt.Errorf("--managed-issuance-writer %q: want <identity>=<uid>", value)
+			}
+			writers = append(writers, managedissuance.Writer{Identity: value[:i], UID: value[i+1:]})
+		}
+	}
+	identities, uids := map[string]bool{}, map[string]bool{}
+	for _, w := range writers {
+		if strings.TrimSpace(w.Identity) == "" || strings.TrimSpace(w.UID) == "" {
+			return nil, errors.New("managed service writer identity and UID must not be empty")
+		}
+		if identities[w.Identity] {
+			return nil, fmt.Errorf("managed service writer identity %q is listed twice", w.Identity)
+		}
+		if uids[w.UID] {
+			return nil, fmt.Errorf("managed service writer UID %q is listed twice", w.UID)
+		}
+		identities[w.Identity], uids[w.UID] = true, true
+	}
+	return writers, nil
 }

@@ -3,7 +3,6 @@ package managedissuance
 import (
 	"context"
 	"errors"
-	"slices"
 
 	iam "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	resourcemanager "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
@@ -56,39 +55,20 @@ func (e *ReviewError) Error() string {
 
 func (e *ReviewError) Unwrap() error { return e.Cause }
 
-// severity orders classes so that, when several writer identities are
-// reviewed, the report names the least certain outcome.
-func (c ReviewClass) severity() int {
-	switch c {
-	case ReviewUnavailable:
-		return 3
-	case ReviewEvaluationFailed:
-		return 2
-	default:
-		return 1
-	}
-}
-
-// checkWriter confirms, with a live access review, that one of the configured
-// writer identities may still create TLSCertificates as the given UID. It
-// fails closed: any outcome other than an explicit allow is an error, and
-// ReviewError carries which kind it was. With several identities the least
-// certain failure is reported.
+// checkWriter confirms, with a live access review, that the writer owning the
+// certificate's UID may still create TLSCertificates. Only that writer's
+// identity is reviewed, with that writer's own UID, so another writer's grant
+// can never stand in for it. It fails closed: any outcome other than an
+// explicit allow is an error, and ReviewError carries which kind it was.
 func (policy *Authorizer) checkWriter(ctx context.Context, uid string) error {
-	if policy.Reviews == nil || len(policy.WriterIdentities) == 0 || slices.Contains(policy.WriterIdentities, "") || uid == "" || !slices.Contains(policy.WriterUIDs, uid) {
+	writer, ok := policy.writerForUID(uid)
+	if policy.Reviews == nil || !ok || writer.Identity == "" {
 		return errors.New("managed writer access review is not configured")
 	}
-	var worst *ReviewError
-	for _, identity := range policy.WriterIdentities {
-		err := policy.review(ctx, identity, uid)
-		if err == nil {
-			return nil
-		}
-		if worst == nil || err.Class.severity() > worst.Class.severity() {
-			worst = err
-		}
+	if err := policy.review(ctx, writer.Identity, writer.UID); err != nil {
+		return err
 	}
-	return worst
+	return nil
 }
 
 func (policy *Authorizer) review(ctx context.Context, identity, uid string) *ReviewError {

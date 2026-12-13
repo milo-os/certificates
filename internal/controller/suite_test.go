@@ -366,7 +366,7 @@ const managedSuffix = "connect.example.net"
 
 func suiteManagedIssuance() *managedissuance.Authorizer {
 	return &managedissuance.Authorizer{
-		Reviews: fake.NewClientBuilder().Build(), WriterIdentities: []string{"managed-writer"}, WriterUIDs: []string{"suite-writer-uid"},
+		Reviews: fake.NewClientBuilder().Build(), Writers: []managedissuance.Writer{{Identity: "managed-writer", UID: "suite-writer-uid"}},
 		ClusterName: "no-such-project", Namespace: "no-such-namespace", DomainSuffix: managedSuffix, DelegationZone: delegationZone,
 	}
 }

@@ -214,7 +214,7 @@ Certificate; the stored key remains private. Periodic checks are not atomic with
 ACME. Suspension neither revokes an issued certificate nor closes a TLS session.
 
 The review is not cached: every reconcile of a managed certificate makes one
-review call per configured writer identity until one allows, and the controller
+review call to the writer that owns the certificate's UID, and the controller
 requeues each managed certificate on the delegation recheck interval. Expect
 roughly one review per managed certificate per interval, plus one per watch
 event, against the Project API. A failed review reports why: an unavailable
@@ -262,8 +262,8 @@ Secrets.
 | `--managed-issuance-cluster-name` | empty | Exact Milo Project name in discovery and authenticated admission context |
 | `--managed-issuance-namespace` | empty | Namespace for managed TLSCertificates |
 | `--managed-issuance-domain-suffix` | empty | Canonical lowercase managed domain boundary |
-| `--managed-issuance-writer-identities` | empty | Authenticated writer usernames; repeat the flag or use a comma list |
-| `--managed-issuance-writer-uid` | empty | Exact authenticated writer UIDs; repeat the flag or use a comma list. A writer may only create certificates bearing its own UID |
+| `--managed-issuance-writer` | empty | `<identity>=<uid>`, repeatable: the exact authenticated username and the UID it authenticates with. Each writer is one pair; admission and review always use them together, and a writer may only create certificates bearing its own UID. Duplicate identities or UIDs are refused |
+| `--managed-issuance-writer-identities`, `--managed-issuance-writer-uid` | empty | Deprecated single-writer form. Each takes exactly one value and together they are one pair; several values are refused. Cannot be combined with `--managed-issuance-writer` |
 | `--allowed-writer-identities` | `system:control@networking.datumapis.com` | Ordinary writer usernames. Empty disables ordinary identity checks, but not status or managed issuance checks |
 | `--service-identities` | empty | The service's usernames in project control planes. Only they may write status. Required when the webhook is enabled |
 | `--allowed-deleter-identities` | `system:control@platform.miloapis.com`, kube-system namespace-controller and generic-garbage-collector | Extra usernames allowed to delete a `TLSCertificate` and make metadata-only changes, such as removing finalizers: whatever deletes namespaces and collects garbage in project control planes. Milo's controller manager uses `system:control@platform.miloapis.com`. Preview environments use `control@platform.miloapis.com`, without the `system:` prefix, and must override this flag. The kube-system ServiceAccounts apply only to a stock kube-controller-manager |
@@ -276,7 +276,8 @@ Secrets.
 Point the issuers at the ACME staging endpoint in non-production environments;
 the service never hardcodes an ACME server.
 
-All six `--managed-issuance-*` flags must be supplied together, along with the
+The kubeconfig, cluster-name, namespace and domain-suffix flags and at least one
+writer pair must be supplied together, along with the
 DNS01 issuer and delegation zone. They are CLI flags alongside
 `--server-config=/config/config.yaml`, not fields in that YAML. Configure both
 admission and controller deployments consistently. The reviewer kubeconfig can

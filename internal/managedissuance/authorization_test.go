@@ -21,7 +21,7 @@ func (review reviewer) Create(_ context.Context, object client.Object, _ ...clie
 }
 
 func TestScopedIssuance(t *testing.T) {
-	policy := Authorizer{WriterUIDs: []string{"uid"}, WriterIdentities: []string{"writer"}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
+	policy := Authorizer{Writers: []Writer{{Identity: "writer", UID: "uid"}}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
 	target := certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Spec: certificates.TLSCertificateSpec{ManagedWriterUID: "uid", Issuance: certificates.IssuanceModeDNS01, DNSNames: []certificates.DNSName{"one.public.example.com"}}}
 	calls := 0
 	status := authz.SubjectAccessReviewStatus{Allowed: true}
@@ -75,7 +75,7 @@ func TestScopedIssuance(t *testing.T) {
 }
 
 func TestReviewFailuresKeepTheirClassAndFailClosed(t *testing.T) {
-	policy := Authorizer{WriterUIDs: []string{"uid"}, WriterIdentities: []string{"writer"}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
+	policy := Authorizer{Writers: []Writer{{Identity: "writer", UID: "uid"}}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
 	target := certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Spec: certificates.TLSCertificateSpec{ManagedWriterUID: "uid", Issuance: certificates.IssuanceModeDNS01, DNSNames: []certificates.DNSName{"one.public.example.com"}}}
 	cases := []struct {
 		name    string
@@ -118,8 +118,8 @@ func TestReviewFailuresKeepTheirClassAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestSeveralWritersEachNeedTheirOwnLiveReview(t *testing.T) {
-	policy := Authorizer{WriterUIDs: []string{"uid-a", "uid-b"}, WriterIdentities: []string{"writer-a", "writer-b"}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
+func TestEachWriterIsReviewedOnlyAsItself(t *testing.T) {
+	policy := Authorizer{Writers: []Writer{{Identity: "writer-a", UID: "uid-a"}, {Identity: "writer-b", UID: "uid-b"}}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
 	allowedUser := "writer-b"
 	var reviewed []string
 	policy.Reviews = reviewer(func(obj client.Object) error {
@@ -132,16 +132,18 @@ func TestSeveralWritersEachNeedTheirOwnLiveReview(t *testing.T) {
 		return &certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Spec: certificates.TLSCertificateSpec{ManagedWriterUID: uid, Issuance: certificates.IssuanceModeDNS01, DNSNames: []certificates.DNSName{"one.public.example.com"}}}
 	}
 	if err := policy.Verify(context.Background(), tc("uid-b"), "service", true); err != nil {
-		t.Fatalf("second writer refused: %v", err)
+		t.Fatalf("writer B refused: %v", err)
 	}
-	if !reflect.DeepEqual(reviewed, []string{"writer-a/uid-b", "writer-b/uid-b"}) {
-		t.Fatalf("reviews must carry the certificate's UID for each identity: %v", reviewed)
+	// Writer A's grant is withdrawn and only B is still allowed. A certificate
+	// owned by uid-a must not be rescued by B's grant.
+	reviewed = nil
+	if err := policy.Verify(context.Background(), tc("uid-a"), "service", true); err == nil {
+		t.Fatal("a certificate owned by the withdrawn writer kept issuing on another writer's grant")
+	}
+	if !reflect.DeepEqual(reviewed, []string{"writer-a/uid-a"}) {
+		t.Fatalf("only the owning writer may be reviewed: %v", reviewed)
 	}
 	if err := policy.Verify(context.Background(), tc("uid-c"), "service", true); err == nil {
-		t.Fatal("unlisted writer UID accepted")
-	}
-	allowedUser = ""
-	if err := policy.Verify(context.Background(), tc("uid-a"), "service", true); err == nil {
-		t.Fatal("accepted with every identity denied")
+		t.Fatal("unknown writer UID accepted")
 	}
 }

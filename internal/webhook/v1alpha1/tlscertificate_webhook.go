@@ -66,7 +66,7 @@ func (v *Validator) ValidateUpdate(ctx context.Context, oldTC, tc *certificatesv
 		return nil, apierrors.NewInternalError(err)
 	}
 	if req.SubResource == "status" {
-		if v.ManagedIssuance != nil && slices.Contains(v.ManagedIssuance.WriterIdentities, req.UserInfo.Username) {
+		if v.ManagedIssuance != nil && v.ManagedIssuance.IsWriterIdentity(req.UserInfo.Username) {
 			return nil, forbidden(tc, req.UserInfo.Username, "write TLSCertificate status")
 		}
 		if slices.Contains(v.ServiceIdentities, req.UserInfo.Username) {
@@ -98,8 +98,8 @@ func (v *Validator) authorize(ctx context.Context, tc *certificatesv1alpha1.TLSC
 	if err != nil {
 		return apierrors.NewInternalError(err)
 	}
-	if v.ManagedIssuance != nil && slices.Contains(v.ManagedIssuance.WriterIdentities, req.UserInfo.Username) {
-		if tc.Spec.ManagedWriterUID == "" || req.UserInfo.UID == "" || !v.managedWriterUID(req, tc) || managedCluster(req) != v.ManagedIssuance.ClusterName || tc.Namespace != v.ManagedIssuance.Namespace {
+	if v.ManagedIssuance != nil && v.ManagedIssuance.IsWriterIdentity(req.UserInfo.Username) {
+		if tc.Spec.ManagedWriterUID == "" || req.UserInfo.UID == "" || !v.managedWriter(req, tc) || managedCluster(req) != v.ManagedIssuance.ClusterName || tc.Namespace != v.ManagedIssuance.Namespace {
 			return forbidden(tc, req.UserInfo.Username, action)
 		}
 		return nil
@@ -147,7 +147,7 @@ func (v *Validator) validateManaged(ctx context.Context, tc *certificatesv1alpha
 	if err != nil {
 		return apierrors.NewInternalError(err)
 	}
-	if v.ManagedIssuance == nil || !v.managedWriterUID(req, tc) || !slices.Contains(v.ManagedIssuance.WriterIdentities, req.UserInfo.Username) {
+	if v.ManagedIssuance == nil || !v.managedWriter(req, tc) {
 		return forbidden(tc, req.UserInfo.Username, "request managed service issuance")
 	}
 	if err := v.ManagedIssuance.Verify(ctx, tc, managedCluster(req), false); err != nil {
@@ -166,10 +166,10 @@ func managedCluster(req admission.Request) string {
 	return names[0]
 }
 
-// managedWriterUID reports whether the request is authenticated as one of the
-// configured writer UIDs and that UID is the one the certificate names, so a
-// writer can only create and change certificates bearing its own UID.
-func (v *Validator) managedWriterUID(req admission.Request, tc *certificatesv1alpha1.TLSCertificate) bool {
-	uid := req.UserInfo.UID
-	return uid != "" && uid == tc.Spec.ManagedWriterUID && slices.Contains(v.ManagedIssuance.WriterUIDs, uid)
+// managedWriter reports whether the request is authenticated as exactly one
+// configured writer pair (username and UID together) and that UID is the one
+// the certificate names, so a writer can only create and change certificates
+// bearing its own UID.
+func (v *Validator) managedWriter(req admission.Request, tc *certificatesv1alpha1.TLSCertificate) bool {
+	return req.UserInfo.UID == tc.Spec.ManagedWriterUID && v.ManagedIssuance.IsWriter(req.UserInfo.Username, req.UserInfo.UID)
 }

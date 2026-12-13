@@ -377,7 +377,7 @@ func TestExchangeSkipsPacketsThatAreNotTheResponse(t *testing.T) {
 		}
 		respond(func(m *dnsmessage.Message) { m.ID++ })             // wrong ID
 		respond(func(m *dnsmessage.Message) { m.Response = false }) // not a response
-		respond(func(m *dnsmessage.Message) {                              // wrong question
+		respond(func(m *dnsmessage.Message) {                       // wrong question
 			m.Questions = []dnsmessage.Question{{Name: dnsmessage.MustNewName("other.example.com."), Type: q.Questions[0].Type, Class: dnsmessage.ClassINET}}
 		})
 		respond(func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError }) // the real one
@@ -391,5 +391,93 @@ func TestExchangeSkipsPacketsThatAreNotTheResponse(t *testing.T) {
 	}
 	if resp.RCode != dnsmessage.RCodeNameError {
 		t.Fatalf("got rcode %v, want the matching response", resp.RCode)
+	}
+}
+
+// A nameserver that is not authoritative for the apex must not be believed:
+// its answers are not evidence about the zone. Here such a server holds no
+// record, so trusting it would report the record as missing even though the
+// configured resolver has it.
+func TestNonAuthoritativeApexAnswerSendsTheLookupToTheFallback(t *testing.T) {
+	const record = "_acme-challenge.www.sub.example.com"
+	lame := startStub(t, "127.0.0.1:0", true, stubAnswers{
+		"sub.example.com": byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeSOA: soa}),
+	})
+	recursive := startStubDNS(t, stubAnswers{
+		"www.sub.example.com": byType(nil),
+		"sub.example.com":     byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeNS: nsTo("ns.lame.example.net")}),
+		"ns.lame.example.net": byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1")}),
+		record:                cnameTo(testTarget),
+	})
+	r := delegated(t, recursive, byHost(map[string]string{"ns.lame.example.net": lame}))
+
+	servers := r.authoritativeServers(context.Background(), record)
+	if servers != nil {
+		t.Fatalf("got servers %v, want none: a non-authoritative apex answer is not confirmation", servers)
+	}
+	if got, problems := check(t, r, record); got != delegationOK {
+		t.Fatalf("got state %d (%v), want OK from the configured resolver", got, problems)
+	}
+}
+
+// The production resolver must never dial a nameserver address in a denied
+// range, however the zone owner points its NS records. The resolver is built
+// by NewAuthoritativeResolver so its real address policy is in effect; only
+// the address-to-endpoint mapping is replaced, to record which addresses the
+// resolver would have dialled and to keep any query off port 53.
+func TestProductionResolverNeverDialsDeniedNameserverAddresses(t *testing.T) {
+	tests := map[string]struct {
+		addr       string
+		wantDialed bool
+	}{
+		"loopback IPv4":       {"127.0.0.1", false},
+		"private IPv4":        {"10.0.0.1", false},
+		"private 192.168":     {"192.168.1.1", false},
+		"link-local IPv4":     {"169.254.169.254", false},
+		"loopback IPv6":       {"::1", false},
+		"unique-local IPv6":   {"fd00::1", false},
+		"public IPv4 (check)": {"8.8.8.8", true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			// The zone's server has no record, the configured resolver has it:
+			// dialling the server would report the record as missing.
+			auth := startStubDNS(t, zone("example.com", nil))
+			ip := netip.MustParseAddr(tt.addr)
+			qtype := dnsmessage.TypeA
+			if ip.Is6() {
+				qtype = dnsmessage.TypeAAAA
+			}
+			recursive := startStubDNS(t, stubAnswers{
+				"www.example.com": byType(nil),
+				"example.com":     byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeNS: nsTo("ns1.example.net")}),
+				"ns1.example.net": byType(map[dnsmessage.Type]stubAnswer{qtype: addrs(tt.addr)}),
+				testRecord:        cnameTo(testTarget),
+			})
+
+			r, ok := NewAuthoritativeResolver(recursive).(*authoritativeResolver)
+			if !ok {
+				t.Fatal("NewAuthoritativeResolver did not return an *authoritativeResolver")
+			}
+			var dialed []netip.Addr
+			r.serverAddr = func(_ string, ip netip.Addr) string {
+				dialed = append(dialed, ip)
+				return auth
+			}
+
+			got, problems := check(t, r, testRecord)
+			if tt.wantDialed {
+				if len(dialed) == 0 || got != delegationBroken {
+					t.Fatalf("control: got state %d (%v), dialed %v; want the public address used and the server's answer taken", got, problems, dialed)
+				}
+				return
+			}
+			if len(dialed) != 0 {
+				t.Fatalf("dialled %v, want no query to a denied address", dialed)
+			}
+			if got != delegationOK {
+				t.Fatalf("got state %d (%v), want OK from the configured resolver", got, problems)
+			}
+		})
 	}
 }

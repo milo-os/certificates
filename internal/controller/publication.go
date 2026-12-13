@@ -58,7 +58,7 @@ func nextPostSignalCheck(elapsed time.Duration) (time.Duration, bool) {
 // start, unless the last accepted value was first seen less than
 // minPublicationInterval ago: it is then recorded as throttled and starts
 // nothing. A recorded value reports how long ago it was first seen. Removing
-// the annotation clears the record. changed reports whether the anchor needs to
+// the annotation forgets the value but keeps that time. changed reports whether the anchor needs to
 // be written.
 func observePublication(anchor *corev1.ConfigMap, value string, now time.Time) (elapsed time.Duration, signalled, changed bool) {
 	if value == "" {
@@ -88,13 +88,14 @@ func observePublication(anchor *corev1.ConfigMap, value string, now time.Time) (
 	return 0, true, true
 }
 
-// clearPublication removes the record and reports whether there was one.
+// clearPublication forgets the observed value and reports whether there was
+// one. It keeps the time of the last accepted value, so removing the
+// annotation and setting a new one cannot skip minPublicationInterval.
 func clearPublication(anchor *corev1.ConfigMap) bool {
 	if _, ok := anchor.Annotations[publishedObservedAnnotation]; !ok {
 		return false
 	}
 	delete(anchor.Annotations, publishedObservedAnnotation)
-	delete(anchor.Annotations, publishedObservedAtAnnotation)
 	delete(anchor.Annotations, publishedThrottledAnnotation)
 	return true
 }

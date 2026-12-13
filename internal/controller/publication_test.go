@@ -157,9 +157,26 @@ func TestValuesInsideTheMinimumIntervalDoNotStartTheSchedule(t *testing.T) {
 	if since, signalled, changed := observePublication(anchor, "3", start.Add(11*time.Second)); !signalled || !changed || since != 0 {
 		t.Fatalf("a value after the interval must start the schedule: (%s, %v, %v)", since, signalled, changed)
 	}
-	// Removing the annotation clears everything, including the throttle mark.
+	// Removing the annotation forgets the value and the throttle mark but keeps
+	// the time of the last accepted value.
 	observePublication(anchor, "", start.Add(30*time.Second))
-	if len(anchor.Annotations) != 0 {
-		t.Fatalf("annotations left behind: %v", anchor.Annotations)
+	if _, ok := anchor.Annotations[publishedObservedAtAnnotation]; len(anchor.Annotations) != 1 || !ok {
+		t.Fatalf("want only the accepted-at time left, got %v", anchor.Annotations)
+	}
+}
+
+func TestRemovingTheAnnotationDoesNotSkipTheMinimumInterval(t *testing.T) {
+	anchor := &corev1.ConfigMap{}
+	start := time.Now()
+	observePublication(anchor, "1", start)
+	observePublication(anchor, "", start.Add(2*time.Second))
+
+	if since, signalled, _ := observePublication(anchor, "2", start.Add(4*time.Second)); signalled || since != 0 {
+		t.Fatal("set, remove, set within the interval must be throttled")
+	}
+	// Set again after the interval, from the same kept time.
+	observePublication(anchor, "", start.Add(5*time.Second))
+	if _, signalled, changed := observePublication(anchor, "3", start.Add(11*time.Second)); !signalled || !changed {
+		t.Fatal("a value after the interval must start the schedule")
 	}
 }

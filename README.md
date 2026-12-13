@@ -48,7 +48,9 @@ spec:
   replay the schedule for a value it has already handled. At most one value
   every 10 seconds starts that schedule: a value set sooner than 10 seconds
   after the last accepted one is recorded but waits for the normal recheck,
-  or for the next value set after the interval. Clients that never
+  or for the next value set after the interval. Removing the annotation does not reset the interval. The limit
+  applies only to this follow-up schedule: every new value still causes one
+  reconcile and one delegation check. Clients that never
   set the annotation still work: the service rechecks every minute until the
   records resolve.
 - Delegation is checked against the authoritative nameservers of the name's

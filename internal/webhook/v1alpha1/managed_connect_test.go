@@ -202,3 +202,29 @@ func TestOrdinaryWriterRefusedUnderManagedSuffix(t *testing.T) {
 		t.Fatalf("ordinary rename into the managed suffix: want Invalid, got %v", err)
 	}
 }
+
+func TestManagedWriterUIDImmutableAtAdmission(t *testing.T) {
+	v := managedValidator()
+	v.WriterIdentities = []string{writer}
+	managed := tlsCertificate(certificates.IssuanceModeDNS01, "x.connect.example.net")
+	managed.Spec.ManagedWriterUID = "writer-uid"
+	// An ordinary writer converts a managed certificate into an ordinary one.
+	// Only the immutability check refuses this; the new spec is otherwise valid.
+	converted := tlsCertificate(certificates.IssuanceModeDNS01, "fine.example.com")
+	if _, err := v.ValidateUpdate(requestContext(writer, ""), managed, converted); err == nil {
+		t.Fatal("ordinary writer cleared managedWriterUID")
+	}
+}
+
+func TestManagedSpecChangeRefused(t *testing.T) {
+	v := managedValidator()
+	managed := tlsCertificate(certificates.IssuanceModeDNS01, "x.connect.example.net")
+	managed.Spec.ManagedWriterUID = "writer-uid"
+	// The new name is outside the managed suffix and not denied, so only the
+	// managed-spec-change refusal stops the rename.
+	renamed := managed.DeepCopy()
+	renamed.Spec.DNSNames[0] = "fine.example.com"
+	if _, err := v.ValidateUpdate(managedRequest(connectWriter, "service-project"), managed, renamed); err == nil {
+		t.Fatal("managed writer rewrote a managed certificate's name")
+	}
+}

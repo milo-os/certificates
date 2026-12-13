@@ -90,7 +90,6 @@ type TLSCertificateReconciler struct {
 	DNS01DelegationZone  string
 	DeniedDomainSuffixes []string
 	Resolver             CNAMEResolver
-	signals              publicationSignals
 
 	DelegationRecheckInterval time.Duration
 	DelegatedRecheckInterval  time.Duration
@@ -242,7 +241,12 @@ func (r *TLSCertificateReconciler) computeStatus(
 		// A client that has published the records says so through an
 		// annotation. Right after that, a failed check is probably the
 		// authoritative servers catching up, so look again soon.
-		sinceSignal, signalled := r.signals.observe(signalKey(clusterName, tc), tc.Annotations[certificatesv1alpha1.DNSRecordsPublishedAnnotation], time.Now())
+		sinceSignal, signalled, changed := observePublication(anchor, tc.Annotations[certificatesv1alpha1.DNSRecordsPublishedAnnotation], time.Now())
+		if changed {
+			if err := r.mgr.GetLocalManager().GetClient().Update(ctx, anchor); err != nil {
+				return ctrl.Result{}, fmt.Errorf("recording publication signal on %s: %w", anchor.Name, err)
+			}
+		}
 
 		state, problems := checkDelegation(ctx, r.Resolver, tc.Status.RequiredDNSRecords)
 		suspend, unconfirmed, err := r.recordDelegation(ctx, anchor, state)
@@ -276,7 +280,6 @@ func (r *TLSCertificateReconciler) computeStatus(
 			}
 		}
 	} else {
-		r.signals.forget(signalKey(clusterName, tc))
 		apimeta.RemoveStatusCondition(&tc.Status.Conditions, certificatesv1alpha1.ConditionDNSDelegationReady)
 		delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
 	}
@@ -658,7 +661,6 @@ func (r *TLSCertificateReconciler) finalize(ctx context.Context, cl cluster.Clus
 		return err
 	}
 	delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
-	r.signals.forget(signalKey(clusterName, tc))
 
 	base := tc.DeepCopy()
 	controllerutil.RemoveFinalizer(tc, tlsCertificateFinalizer)

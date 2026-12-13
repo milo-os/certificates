@@ -87,9 +87,14 @@ type stubDNSServer struct {
 
 func startStubDNS(t *testing.T, answers map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode) string {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return startStubDNSOn(t, "127.0.0.1:0", answers)
+}
+
+func startStubDNSOn(t *testing.T, listen string, answers map[string]func(*dnsmessage.Builder, dnsmessage.Question) dnsmessage.RCode) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", listen)
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("cannot listen on %s: %v", listen, err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	s := &stubDNSServer{conn: conn, answers: answers}

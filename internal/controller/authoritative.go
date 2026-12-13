@@ -238,10 +238,10 @@ func (r *authoritativeResolver) confirmApex(ctx context.Context, name string, se
 			queryCtx, cancel := context.WithTimeout(ctx, authoritativeAddrTimeout)
 			resp, err := queryDNS(queryCtx, addr, name, dnsmessage.TypeSOA)
 			cancel()
-			if err != nil || !resp.Header.Authoritative {
+			if err != nil || !resp.Authoritative {
 				continue
 			}
-			switch resp.Header.RCode {
+			switch resp.RCode {
 			case dnsmessage.RCodeNameError:
 				return apexRejected
 			case dnsmessage.RCodeSuccess:
@@ -293,7 +293,7 @@ func queryDNS(ctx context.Context, addr, name string, qtype dnsmessage.Type) (*d
 		if err != nil {
 			return nil, err
 		}
-		if !resp.Header.Truncated {
+		if !resp.Truncated {
 			return resp, nil
 		}
 	}
@@ -354,7 +354,7 @@ func exchange(ctx context.Context, network, addr string, query dnsmessage.Messag
 
 // answers reports whether resp is a response to query.
 func answers(resp dnsmessage.Message, query dnsmessage.Message) bool {
-	if !resp.Header.Response || resp.Header.ID != query.Header.ID || len(resp.Questions) != 1 {
+	if !resp.Response || resp.ID != query.ID || len(resp.Questions) != 1 {
 		return false
 	}
 	got, want := resp.Questions[0], query.Questions[0]

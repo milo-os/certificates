@@ -369,18 +369,18 @@ func TestExchangeSkipsPacketsThatAreNotTheResponse(t *testing.T) {
 			return
 		}
 		respond := func(mutate func(*dnsmessage.Message)) {
-			m := dnsmessage.Message{Header: dnsmessage.Header{ID: q.Header.ID, Response: true, Authoritative: true}, Questions: q.Questions}
+			m := dnsmessage.Message{Header: dnsmessage.Header{ID: q.ID, Response: true, Authoritative: true}, Questions: q.Questions}
 			mutate(&m)
 			if b, err := m.Pack(); err == nil {
 				_, _ = conn.WriteTo(b, from)
 			}
 		}
-		respond(func(m *dnsmessage.Message) { m.Header.ID++ })             // wrong ID
-		respond(func(m *dnsmessage.Message) { m.Header.Response = false }) // not a response
+		respond(func(m *dnsmessage.Message) { m.ID++ })             // wrong ID
+		respond(func(m *dnsmessage.Message) { m.Response = false }) // not a response
 		respond(func(m *dnsmessage.Message) {                              // wrong question
 			m.Questions = []dnsmessage.Question{{Name: dnsmessage.MustNewName("other.example.com."), Type: q.Questions[0].Type, Class: dnsmessage.ClassINET}}
 		})
-		respond(func(m *dnsmessage.Message) { m.Header.RCode = dnsmessage.RCodeNameError }) // the real one
+		respond(func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError }) // the real one
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -389,7 +389,7 @@ func TestExchangeSkipsPacketsThatAreNotTheResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a mismatched packet must not fail the query: %v", err)
 	}
-	if resp.Header.RCode != dnsmessage.RCodeNameError {
-		t.Fatalf("got rcode %v, want the matching response", resp.Header.RCode)
+	if resp.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("got rcode %v, want the matching response", resp.RCode)
 	}
 }

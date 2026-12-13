@@ -70,6 +70,12 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 			t.Fatalf("authorization not retried promptly: %v", result)
 		}
 	}
+	assertReason := func(want string) {
+		t.Helper()
+		if accepted := condition(tc, certificates.ConditionAccepted); accepted == nil || accepted.Reason != want {
+			t.Fatalf("reason: want %s, got %+v", want, accepted)
+		}
+	}
 	assertSuspended := func() {
 		t.Helper()
 		if accepted := condition(tc, certificates.ConditionAccepted); accepted == nil || accepted.Status != metav1.ConditionFalse {
@@ -116,10 +122,12 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	writerAllowed = false
 	reconcile()
 	assertSuspended()
+	assertReason("ManagedAuthorizationDenied")
 	writerAllowed = true
 	unavailable = true
 	reconcile()
 	assertSuspended()
+	assertReason("ManagedAuthorizationUnavailable")
 	unavailable = false
 	reconcile()
 	if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(&issued), &issued); err != nil {
@@ -156,5 +164,21 @@ func managedIssuedSecret(t *testing.T, name, namespace string, request *certific
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: map[string]string{UpstreamUIDLabel: string(request.UID)}},
 		Type:       corev1.SecretTypeTLS,
 		Data:       map[string][]byte{corev1.TLSCertKey: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})},
+	}
+}
+
+func TestManagedDenialReasonKeepsReviewClass(t *testing.T) {
+	cause := errors.New("cause")
+	for class, want := range map[managedissuance.ReviewClass]string{
+		managedissuance.ReviewUnavailable:      "ManagedAuthorizationUnavailable",
+		managedissuance.ReviewEvaluationFailed: "ManagedAuthorizationEvaluationFailed",
+		managedissuance.ReviewDenied:           "ManagedAuthorizationDenied",
+	} {
+		if got := managedDenialReason(context.Background(), &managedissuance.ReviewError{Class: class, Cause: cause}); got != want {
+			t.Errorf("%s: reason %q, want %q", class, got, want)
+		}
+	}
+	if got := managedDenialReason(context.Background(), errors.New("hostname is outside the managed issuance boundary")); got != "ManagedAuthorizationDenied" {
+		t.Errorf("boundary failure: reason %q", got)
 	}
 }

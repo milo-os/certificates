@@ -17,6 +17,47 @@ type reviewClient interface {
 	Create(context.Context, client.Object, ...client.CreateOption) error
 }
 
+// ReviewClass says why a writer access review did not confirm the writer.
+// Every class fails closed; the class only changes how the failure is
+// logged and reported.
+type ReviewClass string
+
+const (
+	// ReviewUnavailable means the review could not be created, such as an API
+	// outage or a rejected request. Authorization is unknown.
+	ReviewUnavailable ReviewClass = "Unavailable"
+	// ReviewEvaluationFailed means the authorizer answered with an evaluation
+	// error. Authorization is unknown.
+	ReviewEvaluationFailed ReviewClass = "EvaluationFailed"
+	// ReviewDenied means the authorizer answered that the writer may not
+	// create TLSCertificates, such as after access was withdrawn.
+	ReviewDenied ReviewClass = "Denied"
+)
+
+// ReviewError is returned when the writer access review does not confirm the
+// writer. Error() is safe to put in a status condition; Unwrap() returns the
+// underlying cause for logs.
+type ReviewError struct {
+	Class ReviewClass
+	Cause error
+}
+
+func (e *ReviewError) Error() string {
+	switch e.Class {
+	case ReviewUnavailable:
+		return "managed writer access could not be checked: the access review is unavailable"
+	case ReviewEvaluationFailed:
+		return "managed writer access could not be checked: the access review returned an evaluation error"
+	default:
+		return "managed writer is no longer authorized to create TLSCertificates in the service Project"
+	}
+}
+
+func (e *ReviewError) Unwrap() error { return e.Cause }
+
+// checkWriter confirms, with a live access review, that the configured writer
+// may still create TLSCertificates. It fails closed: any outcome other than an
+// explicit allow is an error, and ReviewError carries which kind it was.
 func (policy *Authorizer) checkWriter(ctx context.Context) error {
 	if policy.Reviews == nil || len(policy.WriterIdentities) != 1 || policy.WriterIdentities[0] == "" || policy.WriterUID == "" {
 		return errors.New("managed writer access review is not configured")
@@ -26,8 +67,16 @@ func (policy *Authorizer) checkWriter(ctx context.Context) error {
 		Extra:              map[string]authz.ExtraValue{iam.ParentAPIGroupExtraKey: {resourcemanager.GroupVersion.Group}, iam.ParentKindExtraKey: {"Project"}, iam.ParentNameExtraKey: {policy.ClusterName}},
 		ResourceAttributes: &authz.ResourceAttributes{Group: certificates.GroupVersion.Group, Version: certificates.GroupVersion.Version, Resource: "tlscertificates", Verb: "create", Namespace: policy.Namespace},
 	}}
-	if err := policy.Reviews.Create(ctx, review); err != nil || !review.Status.Allowed || review.Status.Denied || review.Status.EvaluationError != "" {
-		return errors.New("managed writer is not confirmed authorized to create TLSCertificates in the service Project")
+	if err := policy.Reviews.Create(ctx, review); err != nil {
+		return &ReviewError{Class: ReviewUnavailable, Cause: err}
+	}
+	switch {
+	case review.Status.Denied:
+		return &ReviewError{Class: ReviewDenied, Cause: errors.New("review denied the writer")}
+	case review.Status.EvaluationError != "":
+		return &ReviewError{Class: ReviewEvaluationFailed, Cause: errors.New(review.Status.EvaluationError)}
+	case !review.Status.Allowed:
+		return &ReviewError{Class: ReviewDenied, Cause: errors.New("review gave no allow decision")}
 	}
 	return nil
 }

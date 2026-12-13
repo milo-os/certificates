@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	authz "k8s.io/api/authorization/v1"
@@ -70,5 +71,49 @@ func TestScopedIssuance(t *testing.T) {
 	failure = errors.New("unavailable")
 	if policy.Verify(context.Background(), &target, "service", true) == nil {
 		t.Fatal("accepted failed review")
+	}
+}
+
+func TestReviewFailuresKeepTheirClassAndFailClosed(t *testing.T) {
+	policy := Authorizer{WriterUID: "uid", WriterIdentities: []string{"writer"}, ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.public.example.com"}
+	target := certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Spec: certificates.TLSCertificateSpec{ManagedWriterUID: "uid", Issuance: certificates.IssuanceModeDNS01, DNSNames: []certificates.DNSName{"one.public.example.com"}}}
+	cases := []struct {
+		name    string
+		status  authz.SubjectAccessReviewStatus
+		failure error
+		want    ReviewClass
+	}{
+		{name: "outage", failure: errors.New("dial tcp 10.0.0.1: connection refused"), want: ReviewUnavailable},
+		{name: "evaluation error", status: authz.SubjectAccessReviewStatus{Allowed: true, EvaluationError: "partial evaluation"}, want: ReviewEvaluationFailed},
+		{name: "withdrawn", status: authz.SubjectAccessReviewStatus{Denied: true}, want: ReviewDenied},
+		{name: "no decision", status: authz.SubjectAccessReviewStatus{}, want: ReviewDenied},
+	}
+	messages := map[string]ReviewClass{}
+	for _, tc := range cases {
+		policy.Reviews = reviewer(func(obj client.Object) error {
+			obj.(*authz.LocalSubjectAccessReview).Status = tc.status
+			return tc.failure
+		})
+		err := policy.Verify(context.Background(), &target, "service", true)
+		var review *ReviewError
+		if !errors.As(err, &review) {
+			t.Fatalf("%s: want a ReviewError, got %v", tc.name, err)
+		}
+		if review.Class != tc.want {
+			t.Fatalf("%s: class %s, want %s", tc.name, review.Class, tc.want)
+		}
+		if review.Cause == nil {
+			t.Fatalf("%s: cause discarded", tc.name)
+		}
+		if strings.Contains(err.Error(), "10.0.0.1") || strings.Contains(err.Error(), "partial evaluation") {
+			t.Fatalf("%s: status-safe message leaks the cause: %q", tc.name, err)
+		}
+		if other, ok := messages[err.Error()]; ok && other != tc.want {
+			t.Fatalf("%s: classes %s and %s report the same message", tc.name, other, tc.want)
+		}
+		messages[err.Error()] = tc.want
+	}
+	if len(messages) != 3 {
+		t.Fatalf("want 3 distinct messages, got %d", len(messages))
 	}
 }

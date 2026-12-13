@@ -220,7 +220,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 	if tc.Spec.ManagedWriterUID != "" {
 		result.RequeueAfter = r.delegationRecheckInterval()
 		if err := r.ManagedIssuance.Verify(ctx, tc, string(clusterName), true); err != nil {
-			issuer, reason, msg = "", "ManagedAuthorizationDenied", err.Error()
+			issuer, reason, msg = "", managedDenialReason(ctx, err), err.Error()
 		} else {
 			issuer, reason, msg = r.issuerForSuffixes(tc, mode, []string{r.DNS01DelegationZone})
 		}
@@ -882,4 +882,27 @@ func upstreamRequest(labels map[string]string) (mcreconcile.Request, bool) {
 			Name:      labels[downstreamclient.UpstreamOwnerNameLabel],
 		}},
 	}, true
+}
+
+// managedDenialReason names the Accepted=False reason for a failed managed
+// authorization and logs it at a level that fits the cause. A withdrawn
+// writer is an expected outcome; an unreachable or failing review is not.
+// Issuance is suspended in every case.
+func managedDenialReason(ctx context.Context, err error) string {
+	var review *managedissuance.ReviewError
+	if !errors.As(err, &review) {
+		return "ManagedAuthorizationDenied"
+	}
+	logger := log.FromContext(ctx)
+	switch review.Class {
+	case managedissuance.ReviewUnavailable:
+		logger.Error(review.Cause, "managed writer access review unavailable; issuance suspended")
+		return "ManagedAuthorizationUnavailable"
+	case managedissuance.ReviewEvaluationFailed:
+		logger.Error(review.Cause, "managed writer access review failed to evaluate; issuance suspended")
+		return "ManagedAuthorizationEvaluationFailed"
+	default:
+		logger.Info("managed writer is no longer authorized; issuance suspended", "reason", review.Cause.Error())
+		return "ManagedAuthorizationDenied"
+	}
 }

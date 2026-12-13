@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,8 +42,8 @@ var deniedNameserverPrefixes = func() []netip.Prefix {
 	for _, p := range []string{
 		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
 		"172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
-		"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
-		"::/96", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2001:db8::/32",
+		"192.88.99.0/24", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+		"::/96", "::1/128", "100::/64", "3fff::/20", "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2001:db8::/32",
 		"2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 	} {
 		out = append(out, netip.MustParsePrefix(p))
@@ -216,30 +217,52 @@ func (r *authoritativeResolver) nameservers(ctx context.Context, nss []*net.NS) 
 type apexResult int
 
 const (
+	// apexUnreachable means the servers gave no answer that settles the
+	// question: a timeout, SERVFAIL, REFUSED, a non-authoritative answer or
+	// anything else unexpected. The lookup then falls back to the configured
+	// resolver. Uncertainty on the authoritative path must never turn into a
+	// missing record.
 	apexUnreachable apexResult = iota
 	apexConfirmed
 	apexRejected
 )
 
-// confirmApex asks the first server that answers for the SOA of name. Only an
-// authoritative answer whose SOA is owned by name itself proves name is a zone
-// apex; any other answer means it is not.
+// confirmApex asks the servers for the SOA of name. An authoritative answer
+// whose SOA is owned by name itself proves name is a zone apex. Only two
+// answers prove it is not: an authoritative NOERROR whose SOA belongs to a
+// different owner, and an authoritative NXDOMAIN for name. Anything else is
+// uncertain and the next address is tried.
 func (r *authoritativeResolver) confirmApex(ctx context.Context, name string, servers []nameserver) apexResult {
 	for _, ns := range servers {
 		for _, addr := range ns.addrs {
 			queryCtx, cancel := context.WithTimeout(ctx, authoritativeAddrTimeout)
 			resp, err := queryDNS(queryCtx, addr, name, dnsmessage.TypeSOA)
 			cancel()
-			if err != nil {
+			if err != nil || !resp.Header.Authoritative {
 				continue
 			}
-			if resp.Header.Authoritative && resp.Header.RCode == dnsmessage.RCodeSuccess {
-				for _, a := range resp.Answers {
-					if _, ok := a.Body.(*dnsmessage.SOAResource); ok && normalizeDNSName(a.Header.Name.String()) == name {
-						return apexConfirmed
-					}
+			switch resp.Header.RCode {
+			case dnsmessage.RCodeNameError:
+				return apexRejected
+			case dnsmessage.RCodeSuccess:
+				if res := soaOwners(resp, name); res != apexUnreachable {
+					return res
 				}
 			}
+		}
+	}
+	return apexUnreachable
+}
+
+// soaOwners classifies an authoritative NOERROR answer to an SOA query.
+func soaOwners(resp *dnsmessage.Message, name string) apexResult {
+	for _, a := range resp.Answers {
+		if _, ok := a.Body.(*dnsmessage.SOAResource); ok && normalizeDNSName(a.Header.Name.String()) == name {
+			return apexConfirmed
+		}
+	}
+	for _, rr := range slices.Concat(resp.Answers, resp.Authorities) {
+		if _, ok := rr.Body.(*dnsmessage.SOAResource); ok && normalizeDNSName(rr.Header.Name.String()) != name {
 			return apexRejected
 		}
 	}
@@ -266,7 +289,7 @@ func queryDNS(ctx context.Context, addr, name string, qtype dnsmessage.Type) (*d
 		return nil, err
 	}
 	for _, network := range []string{"udp", "tcp"} {
-		resp, err := exchange(ctx, network, addr, query.Header.ID, packed)
+		resp, err := exchange(ctx, network, addr, query, packed)
 		if err != nil {
 			return nil, err
 		}
@@ -277,48 +300,63 @@ func queryDNS(ctx context.Context, addr, name string, qtype dnsmessage.Type) (*d
 	return nil, errors.New("truncated response over TCP")
 }
 
-func exchange(ctx context.Context, network, addr string, id uint16, packed []byte) (*dnsmessage.Message, error) {
+// exchange sends packed and returns the response to it. Packets that are not
+// a response to this query, such as late answers to an earlier one or
+// spoofed ones, are skipped until the deadline.
+func exchange(ctx context.Context, network, addr string, query dnsmessage.Message, packed []byte) (*dnsmessage.Message, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(authoritativeAddrTimeout)
 	}
+	_ = conn.SetDeadline(deadline)
 
-	var raw []byte
 	if network == "tcp" {
 		framed := binary.BigEndian.AppendUint16(nil, uint16(len(packed)))
-		if _, err := conn.Write(append(framed, packed...)); err != nil {
-			return nil, err
-		}
-		var length [2]byte
-		if _, err := io.ReadFull(conn, length[:]); err != nil {
-			return nil, err
-		}
-		raw = make([]byte, binary.BigEndian.Uint16(length[:]))
-		if _, err := io.ReadFull(conn, raw); err != nil {
-			return nil, err
-		}
-	} else {
-		if _, err := conn.Write(packed); err != nil {
-			return nil, err
-		}
-		raw = make([]byte, 4096)
-		n, err := conn.Read(raw)
-		if err != nil {
-			return nil, err
-		}
-		raw = raw[:n]
+		packed = append(framed, packed...)
 	}
-	var resp dnsmessage.Message
-	if err := resp.Unpack(raw); err != nil {
+	if _, err := conn.Write(packed); err != nil {
 		return nil, err
 	}
-	if resp.Header.ID != id {
-		return nil, errors.New("response ID does not match the query")
+	for {
+		var raw []byte
+		if network == "tcp" {
+			var length [2]byte
+			if _, err := io.ReadFull(conn, length[:]); err != nil {
+				return nil, err
+			}
+			raw = make([]byte, binary.BigEndian.Uint16(length[:]))
+			if _, err := io.ReadFull(conn, raw); err != nil {
+				return nil, err
+			}
+		} else {
+			raw = make([]byte, 4096)
+			n, err := conn.Read(raw)
+			if err != nil {
+				return nil, err
+			}
+			raw = raw[:n]
+		}
+		var resp dnsmessage.Message
+		if err := resp.Unpack(raw); err != nil {
+			continue
+		}
+		if answers(resp, query) {
+			return &resp, nil
+		}
 	}
-	return &resp, nil
+}
+
+// answers reports whether resp is a response to query.
+func answers(resp dnsmessage.Message, query dnsmessage.Message) bool {
+	if !resp.Header.Response || resp.Header.ID != query.Header.ID || len(resp.Questions) != 1 {
+		return false
+	}
+	got, want := resp.Questions[0], query.Questions[0]
+	return strings.EqualFold(got.Name.String(), want.Name.String()) && got.Type == want.Type && got.Class == want.Class
 }

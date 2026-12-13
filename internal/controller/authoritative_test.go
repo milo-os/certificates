@@ -213,30 +213,33 @@ func TestAuthoritativeResolverTriesEveryAddressOfANameserver(t *testing.T) {
 }
 
 func TestSilentAuthoritativeServersLeaveTheFallbackItsBudget(t *testing.T) {
-	var sinks []string
-	for range 2 {
-		sink, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = sink.Close() })
-		sinks = append(sinks, sink.LocalAddr().String())
+	// Each nameserver has four addresses that never answer, so the
+	// authoritative path would run for 12s if nothing bounded it.
+	sink, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = sink.Close() })
+	silent := byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4")})
 	recursive := startStubDNS(t, stubAnswers{
 		"www.example.com": byType(nil),
 		"example.com":     byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeNS: nsTo("ns1.example.net", "ns2.example.net")}),
-		"ns1.example.net": byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1")}),
-		"ns2.example.net": byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1")}),
+		"ns1.example.net": silent,
+		"ns2.example.net": silent,
 		testRecord:        cnameTo(testTarget),
 	})
-	r := delegated(t, recursive, byHost(map[string]string{"ns1.example.net": sinks[0], "ns2.example.net": sinks[1]}))
+	r := delegated(t, recursive, byHost(map[string]string{"ns1.example.net": sink.LocalAddr().String(), "ns2.example.net": sink.LocalAddr().String()}))
 
 	start := time.Now()
 	got, problems := check(t, r, testRecord)
 	if got != delegationOK {
 		t.Fatalf("got state %d (%v), want OK from the fallback", got, problems)
 	}
-	if elapsed := time.Since(start); elapsed > dnsLookupTimeout {
+	elapsed := time.Since(start)
+	if elapsed < authoritativeBudget {
+		t.Fatalf("lookup took %s: the silent servers did not use up the authoritative budget", elapsed)
+	}
+	if elapsed > dnsLookupTimeout {
 		t.Fatalf("lookup took %s, over the %s bound", elapsed, dnsLookupTimeout)
 	}
 }
@@ -286,6 +289,7 @@ func TestNameserverAddressPolicy(t *testing.T) {
 		"100.64.0.1", "100.127.255.254", "0.1.2.3", "240.0.0.1", "198.18.0.1", "198.19.255.1", "192.0.0.1",
 		"192.0.2.53", "198.51.100.1", "203.0.113.1", "2001:db8::1",
 		"64:ff9b::808:808", "64:ff9b:1::1", "2002:808:808::1", "::808:808", "2001::1",
+		"192.88.99.1", "3fff::1", "100::1",
 		// IPv4-mapped forms of denied addresses.
 		"::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:100.64.0.1",
 	}
@@ -301,5 +305,91 @@ func TestNameserverAddressPolicy(t *testing.T) {
 	}
 	if NewAuthoritativeResolver("").(*authoritativeResolver).allow(netip.MustParseAddr("10.0.0.1")) {
 		t.Error("the default resolver must use the policy")
+	}
+}
+
+// childZoneWithUncertainApex sets up a healthy delegated child zone whose
+// servers answer the SOA query for the apex with answerSOA, while the parent
+// zone is a normal authoritative server that knows nothing of the record.
+// The recursive resolver is correct. Uncertainty about the apex must reach it
+// instead of walking up to the parent, whose referral reads as not found.
+func childZoneWithUncertainApex(t *testing.T, notAuthoritative bool, answerSOA stubAnswer) (delegationState, []string) {
+	t.Helper()
+	const record = "_acme-challenge.www.sub.example.com"
+	child := startStub(t, "127.0.0.1:0", notAuthoritative, stubAnswers{
+		"sub.example.com": byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeSOA: answerSOA}),
+		record:            cnameTo(testTarget),
+	})
+	parent := startStubDNS(t, zone("example.com", nil))
+	recursive := startStubDNS(t, stubAnswers{
+		"www.sub.example.com":   byType(nil),
+		"sub.example.com":       byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeNS: nsTo("ns.child.example.net")}),
+		"ns.child.example.net":  byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1")}),
+		"example.com":           byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeNS: nsTo("ns.parent.example.net")}),
+		"ns.parent.example.net": byType(map[dnsmessage.Type]stubAnswer{dnsmessage.TypeA: addrs("127.0.0.1")}),
+		record:                  cnameTo(testTarget),
+	})
+	r := delegated(t, recursive, byHost(map[string]string{"ns.child.example.net": child, "ns.parent.example.net": parent}))
+	return check(t, r, record)
+}
+
+func TestUncertainApexFallsBackInsteadOfWalkingUp(t *testing.T) {
+	tests := map[string]struct {
+		notAuthoritative bool
+		answer           stubAnswer
+	}{
+		"answer without the AA bit": {true, soa},
+		"SERVFAIL":                  {false, rcode(dnsmessage.RCodeServerFailure)},
+		"REFUSED":                   {false, rcode(dnsmessage.RCodeRefused)},
+		"NOERROR without an SOA":    {false, byType(nil)},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got, problems := childZoneWithUncertainApex(t, tt.notAuthoritative, tt.answer); got != delegationOK {
+				t.Fatalf("got state %d (%v), want OK from the configured resolver", got, problems)
+			}
+		})
+	}
+}
+
+func TestExchangeSkipsPacketsThatAreNotTheResponse(t *testing.T) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		var q dnsmessage.Message
+		if q.Unpack(buf[:n]) != nil {
+			return
+		}
+		respond := func(mutate func(*dnsmessage.Message)) {
+			m := dnsmessage.Message{Header: dnsmessage.Header{ID: q.Header.ID, Response: true, Authoritative: true}, Questions: q.Questions}
+			mutate(&m)
+			if b, err := m.Pack(); err == nil {
+				_, _ = conn.WriteTo(b, from)
+			}
+		}
+		respond(func(m *dnsmessage.Message) { m.Header.ID++ })             // wrong ID
+		respond(func(m *dnsmessage.Message) { m.Header.Response = false }) // not a response
+		respond(func(m *dnsmessage.Message) {                              // wrong question
+			m.Questions = []dnsmessage.Question{{Name: dnsmessage.MustNewName("other.example.com."), Type: q.Questions[0].Type, Class: dnsmessage.ClassINET}}
+		})
+		respond(func(m *dnsmessage.Message) { m.Header.RCode = dnsmessage.RCodeNameError }) // the real one
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := queryDNS(ctx, conn.LocalAddr().String(), "www.example.com", dnsmessage.TypeSOA)
+	if err != nil {
+		t.Fatalf("a mismatched packet must not fail the query: %v", err)
+	}
+	if resp.Header.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("got rcode %v, want the matching response", resp.Header.RCode)
 	}
 }

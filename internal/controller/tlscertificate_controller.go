@@ -280,6 +280,11 @@ func (r *TLSCertificateReconciler) computeStatus(
 			}
 		}
 	} else {
+		if clearPublication(anchor) {
+			if err := r.mgr.GetLocalManager().GetClient().Update(ctx, anchor); err != nil {
+				return ctrl.Result{}, fmt.Errorf("clearing publication signal on %s: %w", anchor.Name, err)
+			}
+		}
 		apimeta.RemoveStatusCondition(&tc.Status.Conditions, certificatesv1alpha1.ConditionDNSDelegationReady)
 		delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
 	}

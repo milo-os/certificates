@@ -107,13 +107,59 @@ func TestObservePublicationRunsTheScheduleOncePerValue(t *testing.T) {
 		t.Fatalf("no fast check is due %s after the signal", since)
 	}
 
-	if since, _, changed := observePublication(anchor, "2", start.Add(6*time.Second)); !changed || since != 0 {
+	if since, _, changed := observePublication(anchor, "2", start.Add(20*time.Second)); !changed || since != 0 {
 		t.Fatalf("a new value restarts the schedule: got (%s, %v)", since, changed)
 	}
-	if _, signalled, changed := observePublication(anchor, "", start.Add(7*time.Second)); signalled || !changed {
+	if _, signalled, changed := observePublication(anchor, "", start.Add(21*time.Second)); signalled || !changed {
 		t.Fatal("removing the annotation clears the record")
 	}
 	if _, ok := anchor.Annotations[publishedObservedAnnotation]; ok {
 		t.Fatal("the record must be gone")
+	}
+}
+
+func TestRestartMidScheduleResumesIt(t *testing.T) {
+	anchor := &corev1.ConfigMap{}
+	start := time.Now()
+	observePublication(anchor, "1", start)
+
+	// A new process reads the anchor 3s into the schedule: the 2s check is
+	// behind it and the 6s check is next.
+	restarted := anchor.DeepCopy()
+	since, signalled, changed := observePublication(restarted, "1", start.Add(3*time.Second))
+	if !signalled || changed {
+		t.Fatalf("got (%v, %v), want the recorded value to continue", signalled, changed)
+	}
+	if wait, ok := nextPostSignalCheck(since); !ok || wait != 3*time.Second {
+		t.Fatalf("got (%s, %v), want the 6s check in 3s", wait, ok)
+	}
+}
+
+func TestValuesInsideTheMinimumIntervalDoNotStartTheSchedule(t *testing.T) {
+	anchor := &corev1.ConfigMap{}
+	start := time.Now()
+	observePublication(anchor, "1", start)
+
+	// A second value 3s later is recorded but starts nothing, however often
+	// it is observed again.
+	for _, at := range []time.Duration{3 * time.Second, 4 * time.Second, 12 * time.Second} {
+		since, signalled, changed := observePublication(anchor, "2", start.Add(at))
+		if signalled || since != 0 {
+			t.Fatalf("at %s: a throttled value started the schedule (%s, %v)", at, since, signalled)
+		}
+		if changed != (at == 3*time.Second) {
+			t.Fatalf("at %s: changed=%v; only the first sight of the value writes", at, changed)
+		}
+	}
+
+	// The interval runs from the last accepted value, not from the throttled
+	// one, so a value after it is accepted.
+	if since, signalled, changed := observePublication(anchor, "3", start.Add(11*time.Second)); !signalled || !changed || since != 0 {
+		t.Fatalf("a value after the interval must start the schedule: (%s, %v, %v)", since, signalled, changed)
+	}
+	// Removing the annotation clears everything, including the throttle mark.
+	observePublication(anchor, "", start.Add(30*time.Second))
+	if len(anchor.Annotations) != 0 {
+		t.Fatalf("annotations left behind: %v", anchor.Annotations)
 	}
 }

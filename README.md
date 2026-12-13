@@ -45,7 +45,10 @@ spec:
   resolve yet, again 2, 6 and 14 seconds after it first saw that value, to
   cover nameservers that lag the write. The service records the last value it
   acted on on the certificate's anchor, so a restart or leader change does not
-  replay the schedule for a value it has already handled. Clients that never
+  replay the schedule for a value it has already handled. At most one value
+  every 10 seconds starts that schedule: a value set sooner than 10 seconds
+  after the last accepted one is recorded but waits for the normal recheck,
+  or for the next value set after the interval. Clients that never
   set the annotation still work: the service rechecks every minute until the
   records resolve.
 - Delegation is checked against the authoritative nameservers of the name's
@@ -57,6 +60,8 @@ spec:
   Addresses in private, loopback, link-local, carrier-grade NAT, documentation
   and transition ranges are never queried. When no authoritative server can be
   reached, for example because that egress is blocked, or none can be found,
+  or their answers cannot settle where the zone starts (no authoritative
+  flag, SERVFAIL, REFUSED), or the lookup times out,
   the check falls back to the resolver set with `--dns-resolver-address`, or
   to the system resolvers, and then sees that resolver's cache. Each lookup is
   bounded by 5 seconds: 3 for the authoritative servers and 2 reserved for the

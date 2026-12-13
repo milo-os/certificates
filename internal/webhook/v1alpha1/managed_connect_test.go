@@ -228,3 +228,25 @@ func TestManagedSpecChangeRefused(t *testing.T) {
 		t.Fatal("managed writer rewrote a managed certificate's name")
 	}
 }
+
+func TestManagedWriterCannotWriteStatusEvenIfListedAsService(t *testing.T) {
+	v := managedValidator()
+	// Misconfiguration: the managed writer is also a service identity.
+	v.ServiceIdentities = []string{connectWriter, service}
+	tc := tlsCertificate(certificates.IssuanceModeDNS01, "x.connect.example.net")
+	tc.Spec.ManagedWriterUID = "writer-uid"
+	status := func(user string) context.Context {
+		req, err := admission.RequestFromContext(managedRequest(user, "service-project"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SubResource = "status"
+		return admission.NewContextWithRequest(context.Background(), req)
+	}
+	if _, err := v.ValidateUpdate(status(connectWriter), tc, tc.DeepCopy()); err == nil {
+		t.Fatal("managed writer forged status through the service identity list")
+	}
+	if _, err := v.ValidateUpdate(status(service), tc, tc.DeepCopy()); err != nil {
+		t.Fatalf("control: service identity status write refused: %v", err)
+	}
+}

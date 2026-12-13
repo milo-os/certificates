@@ -90,6 +90,7 @@ type TLSCertificateReconciler struct {
 	DNS01DelegationZone  string
 	DeniedDomainSuffixes []string
 	Resolver             CNAMEResolver
+	signals              publicationSignals
 
 	DelegationRecheckInterval time.Duration
 	DelegatedRecheckInterval  time.Duration
@@ -238,6 +239,11 @@ func (r *TLSCertificateReconciler) computeStatus(
 			tc.Status.DelegationTarget = tc.Status.RequiredDNSRecords[0].Content
 		}
 
+		// A client that has published the records says so through an
+		// annotation. Right after that, a failed check is probably the
+		// authoritative servers catching up, so look again soon.
+		sinceSignal, signalled := r.signals.observe(signalKey(clusterName, tc), tc.Annotations[certificatesv1alpha1.DNSRecordsPublishedAnnotation], time.Now())
+
 		state, problems := checkDelegation(ctx, r.Resolver, tc.Status.RequiredDNSRecords)
 		suspend, unconfirmed, err := r.recordDelegation(ctx, anchor, state)
 		if err != nil {
@@ -264,7 +270,13 @@ func (r *TLSCertificateReconciler) computeStatus(
 				truncate("Publish the records in status.requiredDNSRecords: "+strings.Join(problems, "; ")))
 			result.RequeueAfter = r.delegationRecheckInterval()
 		}
+		if signalled && state != delegationOK {
+			if wait, ok := nextPostSignalCheck(sinceSignal); ok {
+				result.RequeueAfter = min(result.RequeueAfter, wait)
+			}
+		}
 	} else {
+		r.signals.forget(signalKey(clusterName, tc))
 		apimeta.RemoveStatusCondition(&tc.Status.Conditions, certificatesv1alpha1.ConditionDNSDelegationReady)
 		delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
 	}
@@ -646,6 +658,7 @@ func (r *TLSCertificateReconciler) finalize(ctx context.Context, cl cluster.Clus
 		return err
 	}
 	delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
+	r.signals.forget(signalKey(clusterName, tc))
 
 	base := tc.DeepCopy()
 	controllerutil.RemoveFinalizer(tc, tlsCertificateFinalizer)
@@ -752,7 +765,7 @@ func (r *TLSCertificateReconciler) SetupWithManager(mgr mcmanager.Manager) error
 	}
 
 	return mcbuilder.ControllerManagedBy(mgr).
-		For(&certificatesv1alpha1.TLSCertificate{}).
+		For(&certificatesv1alpha1.TLSCertificate{}, mcbuilder.WithPredicates(tlsCertificateChanged())).
 		WithOptions(opts).
 		WatchesRawSource(milosource.MustNewClusterSource(
 			certManager,

@@ -37,6 +37,14 @@ spec:
   CNAME resolves to its exact target. Each CNAME must point directly at the
   target. A chain of CNAMEs is not followed, because the check compares only
   the first hop.
+  After publishing the records, set the annotation
+  `certificates.miloapis.com/dns-records-published` on the TLSCertificate to a
+  new value each time you publish or change them (a timestamp, or the
+  resourceVersion of your own record). The service then checks delegation
+  right away and retries for about 14 seconds while the records propagate,
+  instead of waiting for its next check. The value is an opaque token.
+  Clients that never set it still work: the service rechecks every minute
+  until the records resolve.
 - Renewal is suspended when delegation is definitively broken (the record
   does not exist, or points elsewhere) on three checks spanning at least 30
   minutes, and a good result resets the count. Timeouts, server failures and

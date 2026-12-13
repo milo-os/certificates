@@ -31,6 +31,10 @@ const (
 	acmeChallengePrefix = "_acme-challenge."
 	delegationTokenKey  = "delegationToken"
 	dnsLookupTimeout    = 5 * time.Second
+	// dnsCheckBudget is the total time one certificate's check may spend
+	// across all of its names, so silent nameservers cannot hold a worker for
+	// maxDNSNames*dnsLookupTimeout.
+	dnsCheckBudget = 15 * time.Second
 
 	// DelegationAnchorLabel marks the ConfigMaps that hold delegation tokens.
 	DelegationAnchorLabel = "certificates.miloapis.com/delegation-anchor"
@@ -196,10 +200,21 @@ func requiredDNS01Records(names []certificatesv1alpha1.DNSName, targets map[stri
 // checkDelegation resolves every record. A missing name or a CNAME to the wrong
 // target is definitive; any other lookup error leaves the outcome unknown.
 func checkDelegation(ctx context.Context, resolver CNAMEResolver, records []certificatesv1alpha1.RequiredDNSRecord) (delegationState, []string) {
+	return checkDelegationWithin(ctx, resolver, records, dnsCheckBudget)
+}
+
+// checkDelegationWithin is checkDelegation with an explicit total budget. Each
+// name gets an equal share of what is left, capped at dnsLookupTimeout, so time
+// a fast name leaves over goes to the slower ones. A name with a short share
+// still gets the resolver's authoritative-then-fallback sequence, only with
+// less time for each step; an uncertain result is reported as it is today.
+func checkDelegationWithin(ctx context.Context, resolver CNAMEResolver, records []certificatesv1alpha1.RequiredDNSRecord, budget time.Duration) (delegationState, []string) {
 	state := delegationOK
 	var problems []string
-	for _, rec := range records {
-		lookupCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+	deadline := time.Now().Add(budget)
+	for i, rec := range records {
+		share := time.Until(deadline) / time.Duration(len(records)-i)
+		lookupCtx, cancel := context.WithTimeout(ctx, min(dnsLookupTimeout, max(share, 0)))
 		cname, err := resolver.LookupCNAME(lookupCtx, rec.Name+".")
 		cancel()
 		var dnsErr *net.DNSError

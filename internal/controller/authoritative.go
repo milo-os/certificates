@@ -20,9 +20,9 @@ import (
 const (
 	// A lookup has dnsLookupTimeout in total. The fallback resolver keeps its
 	// own share of it, so slow or silent authoritative servers cannot leave it
-	// without a real attempt. checkDelegation looks records up one after the
-	// other, so a certificate with maxDNSNames names can spend at most
-	// maxDNSNames*dnsLookupTimeout in one check.
+	// without a real attempt. checkDelegation shares dnsCheckBudget across
+	// the names of one certificate, so these are upper bounds that shrink
+	// when the budget is short.
 	fallbackBudget      = 2 * time.Second
 	authoritativeBudget = dnsLookupTimeout - fallbackBudget
 
@@ -80,6 +80,8 @@ type authoritativeResolver struct {
 	allow    func(netip.Addr) bool
 	// serverAddr is the host:port to query for a nameserver address.
 	serverAddr func(nsHost string, ip netip.Addr) string
+	// cache holds confirmed server sets for a short time; nil disables it.
+	cache *serverCache
 }
 
 // NewAuthoritativeResolver returns a resolver that queries the zone's
@@ -90,6 +92,7 @@ func NewAuthoritativeResolver(address string) CNAMEResolver {
 	return &authoritativeResolver{
 		fallback: NewResolver(address),
 		allow:    publicNameserverAddr,
+		cache:    newServerCache(serverCacheTTL, serverCacheMaxEntries, nil),
 		serverAddr: func(_ string, ip netip.Addr) string {
 			return net.JoinHostPort(ip.String(), "53")
 		},
@@ -103,7 +106,15 @@ type nameserver struct {
 }
 
 func (r *authoritativeResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
-	authCtx, cancel := context.WithTimeout(ctx, authoritativeBudget)
+	// Split whatever time the caller left: the fallback keeps up to
+	// fallbackBudget, or half when the caller's budget is short.
+	authBudget, fbBudget := authoritativeBudget, fallbackBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		total := time.Until(deadline)
+		fbBudget = min(fallbackBudget, total/2)
+		authBudget = min(authoritativeBudget, total-fbBudget)
+	}
+	authCtx, cancel := context.WithTimeout(ctx, authBudget)
 	cname, answered, err := r.lookupAuthoritative(authCtx, host)
 	cancel()
 	if answered {
@@ -111,7 +122,7 @@ func (r *authoritativeResolver) LookupCNAME(ctx context.Context, host string) (s
 	}
 	// No authoritative server answered; the configured resolver gives the
 	// answer, and the error, the caller reports.
-	fallbackCtx, cancel := context.WithTimeout(ctx, fallbackBudget)
+	fallbackCtx, cancel := context.WithTimeout(ctx, fbBudget)
 	defer cancel()
 	return r.fallback.LookupCNAME(fallbackCtx, host)
 }
@@ -139,6 +150,8 @@ func (r *authoritativeResolver) lookupAuthoritative(ctx context.Context, host st
 	if missing != nil {
 		return "", true, missing
 	}
+	// Nothing answered, so the cached servers may be stale.
+	r.cache.forget(normalizeDNSName(host))
 	return "", false, nil
 }
 
@@ -154,8 +167,17 @@ func lookupAt(ctx context.Context, addr, host string) (string, error) {
 // confirms it with an SOA record for exactly that name. A name whose NS lookup
 // followed a CNAME returns the target's servers, which are not authoritative
 // for it, so the check rejects it and the walk continues.
+//
+// A confirmed set is cached for serverCacheTTL under the host and under every
+// name the walk passed, so later checks skip discovery and confirmation.
+// Failed or uncertain walks are never cached.
 func (r *authoritativeResolver) authoritativeServers(ctx context.Context, host string) []nameserver {
-	name := normalizeDNSName(host)
+	host = normalizeDNSName(host)
+	if servers, ok := r.cache.get(host); ok {
+		return servers
+	}
+	name := host
+	walked := []string{host}
 	for {
 		_, parent, ok := strings.Cut(name, ".")
 		// A single label is a TLD; its servers are not where records live.
@@ -163,6 +185,11 @@ func (r *authoritativeResolver) authoritativeServers(ctx context.Context, host s
 			return nil
 		}
 		name = parent
+		if servers, ok := r.cache.get(name); ok {
+			r.cache.put(name, servers, walked...)
+			return servers
+		}
+		walked = append(walked, name)
 		nss, err := r.fallback.LookupNS(ctx, name+".")
 		if err != nil || len(nss) == 0 {
 			if ctx.Err() != nil {
@@ -176,6 +203,7 @@ func (r *authoritativeResolver) authoritativeServers(ctx context.Context, host s
 		}
 		switch r.confirmApex(ctx, name, servers) {
 		case apexConfirmed:
+			r.cache.put(name, servers, walked...)
 			return servers
 		case apexRejected:
 			continue

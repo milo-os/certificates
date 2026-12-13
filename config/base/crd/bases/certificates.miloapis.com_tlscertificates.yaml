@@ -101,6 +101,9 @@ spec:
                 - message: issuance is immutable
                   rule: self == oldSelf
               managedWriterUID:
+                description: |-
+                  ManagedWriterUID identifies the project-scoped writer that created this
+                  certificate through managed issuance. It is immutable once set.
                 minLength: 1
                 type: string
             required:
@@ -118,6 +121,8 @@ spec:
             description: TLSCertificateStatus defines the observed state of TLSCertificate.
             properties:
               certificateRevision:
+                description: CertificateRevision is the hex SHA-256 digest of the
+                  issued leaf certificate (DER).
                 pattern: ^[a-f0-9]{64}$
                 type: string
               challenges:

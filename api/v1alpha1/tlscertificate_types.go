@@ -101,6 +101,8 @@ const (
 // +kubebuilder:validation:XValidation:rule="has(self.managedWriterUID) == has(oldSelf.managedWriterUID)",message="managedWriterUID is immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.managedWriterUID) || self.managedWriterUID == oldSelf.managedWriterUID",message="managedWriterUID is immutable"
 type TLSCertificateSpec struct {
+	// ManagedWriterUID identifies the project-scoped writer that created this
+	// certificate through managed issuance. It is immutable once set.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	ManagedWriterUID string `json:"managedWriterUID,omitempty"`
@@ -180,6 +182,7 @@ type ACMEChallenge struct {
 
 // TLSCertificateStatus defines the observed state of TLSCertificate.
 type TLSCertificateStatus struct {
+	// CertificateRevision is the hex SHA-256 digest of the issued leaf certificate (DER).
 	// +optional
 	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
 	CertificateRevision string `json:"certificateRevision,omitempty"`

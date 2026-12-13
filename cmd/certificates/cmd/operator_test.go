@@ -83,11 +83,11 @@ func TestManagedIssuanceFlags(t *testing.T) {
 	if err := flags.validate(); err != nil {
 		t.Fatal(err)
 	}
-	flags.managedIssuanceKubeconfig = "/etc/certificates/managed-connect/kubeconfig.yaml"
+	flags.managedIssuanceKubeconfig = "/etc/certificates/managed-issuance/kubeconfig.yaml"
 	if err := flags.validate(); err == nil {
 		t.Fatal("partial managed configuration accepted")
 	}
-	flags.managedIssuance = managedissuance.Authorizer{WriterUID: "writer-uid", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.com", WriterIdentities: []string{"system:managed-endpoints@connect.datumapis.com"}}
+	flags.managedIssuance = managedissuance.Authorizer{WriterUID: "writer-uid", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.com", WriterIdentities: []string{"system:managed-writer@example.com"}}
 	if err := flags.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestManagedIssuanceFlags(t *testing.T) {
 		t.Fatal("wildcard domain boundary accepted")
 	}
 	command := newOperatorCommand(BuildInfo{})
-	if err := command.Flags().Parse([]string{"--server-config=config.yaml", "--managed-issuance-kubeconfig=reader.yaml", "--managed-issuance-cluster-name=project", "--managed-issuance-namespace=connect", "--managed-issuance-domain-suffix=connect.example.com", "--managed-issuance-writer-identities=system:managed-endpoints@connect.datumapis.com"}); err != nil {
+	if err := command.Flags().Parse([]string{"--server-config=config.yaml", "--managed-issuance-kubeconfig=reader.yaml", "--managed-issuance-cluster-name=project", "--managed-issuance-namespace=connect", "--managed-issuance-domain-suffix=connect.example.com", "--managed-issuance-writer-identities=system:managed-writer@example.com"}); err != nil {
 		t.Fatal(err)
 	}
 }

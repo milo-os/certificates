@@ -261,7 +261,7 @@ All six `--managed-issuance-*` flags must be supplied together, along with the
 DNS01 issuer and delegation zone. They are CLI flags alongside
 `--server-config=/config/config.yaml`, not fields in that YAML. Configure both
 admission and controller deployments consistently. The reviewer kubeconfig can
-be mounted at `/etc/certificates/managed-connect/kubeconfig.yaml`; its credentials
+be mounted at `/etc/certificates/managed-issuance/kubeconfig.yaml`; its credentials
 must only allow creating namespaced access reviews, not stored resource writes or Secret access.
 
 ## Operator config

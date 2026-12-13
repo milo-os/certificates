@@ -482,7 +482,7 @@ var _ = Describe("TLSCertificate reconciler", func() {
 	})
 
 	It("keeps the managed writer UID immutable, including presence", func() {
-		tc := newTLSCertificate(ns, "managed-immutable", certificatesv1alpha1.IssuanceModeDNS01, "opaque.connect.datum.net")
+		tc := newTLSCertificate(ns, "managed-immutable", certificatesv1alpha1.IssuanceModeDNS01, "opaque.connect.example.net")
 		tc.Spec.ManagedWriterUID = "writer-uid"
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		Eventually(get(tc)).Should(hasCondition(certificatesv1alpha1.ConditionAccepted, metav1.ConditionFalse, "ManagedAuthorizationDenied"))

@@ -387,7 +387,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.dnsResolverAddress, "dns-resolver-address", "",
 		"host:port of the DNS server used to find the authoritative nameservers that DNS01 delegation is checked against, and to check when they cannot be reached. Checking them needs egress to public nameservers on UDP and TCP port 53; when that is blocked the check falls back to this server and sees its cache. Uses the system resolvers when empty.")
 
-	cmd.Flags().StringVar(&issuance.managedIssuanceKubeconfig, "managed-issuance-kubeconfig", "", "Access-review kubeconfig pinned to the trusted service service-provider Project.")
+	cmd.Flags().StringVar(&issuance.managedIssuanceKubeconfig, "managed-issuance-kubeconfig", "", "Access-review kubeconfig pinned to the trusted service Project.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.ClusterName, "managed-issuance-cluster-name", "", "Exact trusted service Project name in Milo discovery and admission context.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.Namespace, "managed-issuance-namespace", "", "Trusted service Project namespace.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.DomainSuffix, "managed-issuance-domain-suffix", "", "Managed service hostname boundary; live writer authorization is also required.")

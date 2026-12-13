@@ -15,7 +15,7 @@ import (
 	"go.miloapis.com/certificates/internal/managedissuance"
 )
 
-const connectWriter = "system:managed-endpoints@connect.datumapis.com"
+const connectWriter = "system:managed-writer@example.com"
 
 func managedRequest(username, project string) context.Context {
 	return admission.NewContextWithRequest(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
@@ -27,14 +27,14 @@ func managedRequest(username, project string) context.Context {
 
 func managedValidator() *Validator {
 	return &Validator{
-		DeniedDomainSuffixes: []string{"datum.net"},
-		ManagedIssuance:      &managedissuance.Authorizer{WriterUID: "writer-uid", Reviews: fake.NewClientBuilder().Build(), ClusterName: "service-project", Namespace: "default", DomainSuffix: "connect.datum.net", DelegationZone: "acme.datum.net", WriterIdentities: []string{connectWriter}},
+		DeniedDomainSuffixes: []string{"example.net"},
+		ManagedIssuance:      &managedissuance.Authorizer{WriterUID: "writer-uid", Reviews: fake.NewClientBuilder().Build(), ClusterName: "service-project", Namespace: "default", DomainSuffix: "connect.example.net", DelegationZone: "acme.example.net", WriterIdentities: []string{connectWriter}},
 	}
 }
 
 func TestManagedAdmissionIdentityAndProject(t *testing.T) {
 	validator := managedValidator()
-	tc := tlsCertificate(certificates.IssuanceModeDNS01, "opaque.connect.datum.net")
+	tc := tlsCertificate(certificates.IssuanceModeDNS01, "opaque.connect.example.net")
 	tc.Spec.ManagedWriterUID = "writer-uid"
 	if _, err := validator.ValidateCreate(managedRequest(connectWriter, "service-project"), tc); err != nil {
 		t.Fatal(err)
@@ -91,12 +91,12 @@ func TestManagedAdmissionIdentityAndProject(t *testing.T) {
 func TestManagedBoundaryAlwaysDeniesDelegationAndOrdinaryCallers(t *testing.T) {
 	validator := managedValidator()
 	validator.DeniedDomainSuffixes = nil
-	tc := tlsCertificate(certificates.IssuanceModeDNS01, "opaque.connect.datum.net")
+	tc := tlsCertificate(certificates.IssuanceModeDNS01, "opaque.connect.example.net")
 	if _, err := validator.ValidateCreate(managedRequest(connectWriter, "service-project"), tc); err == nil {
 		t.Fatal("managed suffix not automatically protected")
 	}
 	tc.Spec.ManagedWriterUID = "writer-uid"
-	validator.ManagedIssuance.DelegationZone = "connect.datum.net"
+	validator.ManagedIssuance.DelegationZone = "connect.example.net"
 	if _, err := validator.ValidateCreate(managedRequest(connectWriter, "service-project"), tc); err == nil {
 		t.Fatal("delegation zone bypassed")
 	}
@@ -133,7 +133,7 @@ func TestDedicatedWriterCannotUseOrdinaryPolicy(t *testing.T) {
 
 func TestManagedRequiresUnambiguousProjectContext(t *testing.T) {
 	v := managedValidator()
-	managed := tlsCertificate(certificates.IssuanceModeDNS01, "opaque.connect.datum.net")
+	managed := tlsCertificate(certificates.IssuanceModeDNS01, "opaque.connect.example.net")
 	managed.Spec.ManagedWriterUID = "writer-uid"
 	for _, key := range []string{iam.ParentKindExtraKey, iam.ParentNameExtraKey, iam.ParentAPIGroupExtraKey} {
 		for _, values := range []authenticationv1.ExtraValue{nil, {"wrong"}, {"service-project", "service-project"}} {
@@ -155,11 +155,11 @@ func TestManagedRequiresUnambiguousProjectContext(t *testing.T) {
 
 func TestManagedIdentityReplacementAndMutations(t *testing.T) {
 	validator := managedValidator()
-	request := tlsCertificate(certificates.IssuanceModeDNS01, "one.connect.datum.net")
+	request := tlsCertificate(certificates.IssuanceModeDNS01, "one.connect.example.net")
 	request.Spec.ManagedWriterUID = "writer-uid"
 	ctx := managedRequest(connectWriter, "service-project")
 	changed := request.DeepCopy()
-	changed.Spec.DNSNames[0] = "other.connect.datum.net"
+	changed.Spec.DNSNames[0] = "other.connect.example.net"
 	if _, err := validator.ValidateUpdate(ctx, request, changed); err == nil {
 		t.Fatal("allowed SAN mutation")
 	}

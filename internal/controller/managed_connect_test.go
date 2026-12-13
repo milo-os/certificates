@@ -50,14 +50,14 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 		},
 	}).Build()
 	tc := &certificates.TLSCertificate{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "connect", UID: "certificate-uid"},
-		Spec: certificates.TLSCertificateSpec{DNSNames: []certificates.DNSName{"opaque.connect.datum.net"}, Issuance: certificates.IssuanceModeDNS01, ManagedWriterUID: "writer-uid"},
+		Spec: certificates.TLSCertificateSpec{DNSNames: []certificates.DNSName{"opaque.connect.example.net"}, Issuance: certificates.IssuanceModeDNS01, ManagedWriterUID: "writer-uid"},
 	}
 	resolver := &fakeResolver{records: map[string]string{}, transient: map[string]bool{}}
 	reconciler := &TLSCertificateReconciler{
 		mgr:                  localOnlyManager{local: clientOnlyManager{client: serviceClient}},
 		CertificateNamespace: "certificates-system", DNS01ClusterIssuer: "dns01", DNS01DelegationZone: "acme.example.net",
-		DeniedDomainSuffixes: []string{"datum.net"}, Resolver: resolver,
-		ManagedIssuance: &managedissuance.Authorizer{Reviews: reviewClient, WriterIdentities: []string{"writer"}, WriterUID: "writer-uid", DelegationZone: "acme.example.net", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.datum.net"},
+		DeniedDomainSuffixes: []string{"example.net"}, Resolver: resolver,
+		ManagedIssuance: &managedissuance.Authorizer{Reviews: reviewClient, WriterIdentities: []string{"writer"}, WriterUID: "writer-uid", DelegationZone: "acme.example.net", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.net"},
 	}
 	name := certificates.StoredSecretName(tc.UID)
 	reconcile := func() {
@@ -87,7 +87,7 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 		t.Fatalf("no exact delegation CNAME: %+v", tc.Status)
 	}
 	record := tc.Status.RequiredDNSRecords[0]
-	if record.Type != "CNAME" || record.Name != "_acme-challenge.opaque.connect.datum.net" {
+	if record.Type != "CNAME" || record.Name != "_acme-challenge.opaque.connect.example.net" {
 		t.Fatalf("unexpected delegation: %+v", record)
 	}
 	resolver.set(record.Name, record.Content)

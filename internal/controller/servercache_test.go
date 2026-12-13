@@ -246,22 +246,21 @@ func TestWalkCachesOnlySettledNames(t *testing.T) {
 }
 
 func TestForgetReachesEntriesMadeFromAncestorHits(t *testing.T) {
-	auth := startStubDNS(t, zone("example.com", stubAnswers{testRecord: cnameTo(testTarget)}))
-	recursive := recursiveFor(t, "ns1.example.net")
-	r := delegated(t, recursive, byHost(map[string]string{"ns1.example.net": auth}))
+	r := delegated(t, startStubDNS(t, stubAnswers{}), byHost(nil))
 	r.cache = newServerCache(time.Minute, 16, nil)
+	servers := []nameserver{{host: "ns1.example.net", addrs: []string{"127.0.0.1:1"}}}
+	// www.example.com is cached but is not the apex, so the walk below hits
+	// an entry whose apex differs from the name it hit.
+	r.cache.put("example.com", servers, "www.example.com", "example.com")
 
+	host := normalizeDNSName(testRecord)
 	if len(r.authoritativeServers(context.Background(), testRecord)) == 0 {
 		t.Fatal("walk found no servers")
 	}
-	// The sibling walk hits the apex entry and stores its own entries.
-	if len(r.authoritativeServers(context.Background(), "_acme-challenge.other.example.com")) == 0 {
-		t.Fatal("sibling walk found no servers")
+	if _, apex, ok := r.cache.get(host); !ok || apex != "example.com" {
+		t.Fatalf("entry made from the ancestor hit has apex %q (cached %v), want example.com", apex, ok)
 	}
-	if _, apex, ok := r.cache.get("_acme-challenge.other.example.com"); !ok || apex != "example.com" {
-		t.Fatalf("sibling entry apex = %q (cached %v), want example.com", apex, ok)
-	}
-	r.cache.forget("_acme-challenge.other.example.com")
+	r.cache.forget(host)
 	if n := len(r.cache.entries); n != 0 {
 		t.Fatalf("%d entries left for the apex after forget, want 0", n)
 	}

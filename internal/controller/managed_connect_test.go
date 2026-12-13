@@ -57,7 +57,7 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 		mgr:                  localOnlyManager{local: clientOnlyManager{client: serviceClient}},
 		CertificateNamespace: "certificates-system", DNS01ClusterIssuer: "dns01", DNS01DelegationZone: "acme.example.net",
 		DeniedDomainSuffixes: []string{"example.net"}, Resolver: resolver,
-		ManagedIssuance: &managedissuance.Authorizer{Reviews: reviewClient, WriterIdentities: []string{"writer"}, WriterUID: "writer-uid", DelegationZone: "acme.example.net", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.net"},
+		ManagedIssuance: &managedissuance.Authorizer{Reviews: reviewClient, WriterIdentities: []string{"writer"}, WriterUIDs: []string{"writer-uid"}, DelegationZone: "acme.example.net", ClusterName: "service-project", Namespace: "connect", DomainSuffix: "connect.example.net"},
 	}
 	name := certificates.StoredSecretName(tc.UID)
 	reconcile := func() {
@@ -133,7 +133,7 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 	if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(&issued), &issued); err != nil {
 		t.Fatal(err)
 	}
-	reconciler.ManagedIssuance.WriterUID = "recreated-writer"
+	reconciler.ManagedIssuance.WriterUIDs = []string{"recreated-writer"}
 	reconcile()
 	assertSuspended()
 	if err := serviceClient.Get(ctx, client.ObjectKeyFromObject(stored), stored); err != nil {

@@ -3,6 +3,7 @@ package managedissuance
 import (
 	"context"
 	"errors"
+	"slices"
 
 	iam "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	resourcemanager "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
@@ -55,15 +56,44 @@ func (e *ReviewError) Error() string {
 
 func (e *ReviewError) Unwrap() error { return e.Cause }
 
-// checkWriter confirms, with a live access review, that the configured writer
-// may still create TLSCertificates. It fails closed: any outcome other than an
-// explicit allow is an error, and ReviewError carries which kind it was.
-func (policy *Authorizer) checkWriter(ctx context.Context) error {
-	if policy.Reviews == nil || len(policy.WriterIdentities) != 1 || policy.WriterIdentities[0] == "" || policy.WriterUID == "" {
+// severity orders classes so that, when several writer identities are
+// reviewed, the report names the least certain outcome.
+func (c ReviewClass) severity() int {
+	switch c {
+	case ReviewUnavailable:
+		return 3
+	case ReviewEvaluationFailed:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// checkWriter confirms, with a live access review, that one of the configured
+// writer identities may still create TLSCertificates as the given UID. It
+// fails closed: any outcome other than an explicit allow is an error, and
+// ReviewError carries which kind it was. With several identities the least
+// certain failure is reported.
+func (policy *Authorizer) checkWriter(ctx context.Context, uid string) error {
+	if policy.Reviews == nil || len(policy.WriterIdentities) == 0 || slices.Contains(policy.WriterIdentities, "") || uid == "" || !slices.Contains(policy.WriterUIDs, uid) {
 		return errors.New("managed writer access review is not configured")
 	}
+	var worst *ReviewError
+	for _, identity := range policy.WriterIdentities {
+		err := policy.review(ctx, identity, uid)
+		if err == nil {
+			return nil
+		}
+		if worst == nil || err.Class.severity() > worst.Class.severity() {
+			worst = err
+		}
+	}
+	return worst
+}
+
+func (policy *Authorizer) review(ctx context.Context, identity, uid string) *ReviewError {
 	review := &authz.LocalSubjectAccessReview{ObjectMeta: metav1.ObjectMeta{Namespace: policy.Namespace}, Spec: authz.SubjectAccessReviewSpec{
-		User: policy.WriterIdentities[0], UID: policy.WriterUID,
+		User: identity, UID: uid,
 		Extra:              map[string]authz.ExtraValue{iam.ParentAPIGroupExtraKey: {resourcemanager.GroupVersion.Group}, iam.ParentKindExtraKey: {"Project"}, iam.ParentNameExtraKey: {policy.ClusterName}},
 		ResourceAttributes: &authz.ResourceAttributes{Group: certificates.GroupVersion.Group, Version: certificates.GroupVersion.Version, Resource: "tlscertificates", Verb: "create", Namespace: policy.Namespace},
 	}}

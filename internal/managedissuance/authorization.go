@@ -3,6 +3,7 @@ package managedissuance
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	certificates "go.miloapis.com/certificates/api/v1alpha1"
@@ -11,7 +12,7 @@ import (
 
 type Authorizer struct {
 	Reviews          reviewClient
-	WriterUID        string
+	WriterUIDs       []string
 	ClusterName      string
 	Namespace        string
 	DomainSuffix     string
@@ -26,7 +27,7 @@ func (a *Authorizer) Verify(ctx context.Context, tc *certificates.TLSCertificate
 	if clusterName != a.ClusterName || tc.Namespace != a.Namespace {
 		return errors.New("managed certificate must belong to the configured service Project and namespace")
 	}
-	if tc.Spec.ManagedWriterUID == "" || tc.Spec.ManagedWriterUID != a.WriterUID {
+	if tc.Spec.ManagedWriterUID == "" || !slices.Contains(a.WriterUIDs, tc.Spec.ManagedWriterUID) {
 		return errors.New("managed writer identity has changed")
 	}
 	if tc.Spec.Issuance != certificates.IssuanceModeDNS01 || len(tc.Spec.DNSNames) != 1 {
@@ -37,7 +38,7 @@ func (a *Authorizer) Verify(ctx context.Context, tc *certificates.TLSCertificate
 		return errors.New("hostname is outside the managed issuance boundary")
 	}
 	if renew {
-		return a.checkWriter(ctx)
+		return a.checkWriter(ctx, tc.Spec.ManagedWriterUID)
 	}
 	return nil
 }

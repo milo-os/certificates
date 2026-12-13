@@ -30,7 +30,7 @@ func managedRequest(username, project string) context.Context {
 func managedValidator() *Validator {
 	return &Validator{
 		DeniedDomainSuffixes: []string{"example.net"},
-		ManagedIssuance:      &managedissuance.Authorizer{WriterUID: "writer-uid", Reviews: fake.NewClientBuilder().Build(), ClusterName: "service-project", Namespace: "default", DomainSuffix: "connect.example.net", DelegationZone: "acme.example.net", WriterIdentities: []string{connectWriter}},
+		ManagedIssuance:      &managedissuance.Authorizer{WriterUIDs: []string{"writer-uid"}, Reviews: fake.NewClientBuilder().Build(), ClusterName: "service-project", Namespace: "default", DomainSuffix: "connect.example.net", DelegationZone: "acme.example.net", WriterIdentities: []string{connectWriter}},
 	}
 }
 
@@ -248,5 +248,36 @@ func TestManagedWriterCannotWriteStatusEvenIfListedAsService(t *testing.T) {
 	}
 	if _, err := v.ValidateUpdate(status(service), tc, tc.DeepCopy()); err != nil {
 		t.Fatalf("control: service identity status write refused: %v", err)
+	}
+}
+
+func TestSeveralManagedWritersOnlyActAsTheirOwnUID(t *testing.T) {
+	v := managedValidator()
+	v.ManagedIssuance.WriterUIDs = []string{"writer-uid", "second-uid"}
+	v.ManagedIssuance.WriterIdentities = []string{connectWriter, "system:second-writer@example.com"}
+	as := func(user, uid string) context.Context {
+		req, err := admission.RequestFromContext(managedRequest(user, "service-project"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.UserInfo.UID = uid
+		return admission.NewContextWithRequest(context.Background(), req)
+	}
+	owned := func(uid string) *certificates.TLSCertificate {
+		tc := tlsCertificate(certificates.IssuanceModeDNS01, "x.connect.example.net")
+		tc.Spec.ManagedWriterUID = uid
+		return tc
+	}
+	if _, err := v.ValidateCreate(as("system:second-writer@example.com", "second-uid"), owned("second-uid")); err != nil {
+		t.Fatalf("second writer refused: %v", err)
+	}
+	if _, err := v.ValidateCreate(as(connectWriter, "writer-uid"), owned("second-uid")); err == nil {
+		t.Fatal("writer created a certificate bearing another writer's UID")
+	}
+	if _, err := v.ValidateCreate(as(connectWriter, "unlisted-uid"), owned("unlisted-uid")); err == nil {
+		t.Fatal("unlisted UID accepted")
+	}
+	if _, err := v.ValidateDelete(as(connectWriter, "writer-uid"), owned("second-uid")); err == nil {
+		t.Fatal("writer deleted another writer's certificate")
 	}
 }

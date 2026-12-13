@@ -109,7 +109,7 @@ func TestWriterReviewUsesProjectScopedAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := Authorizer{
-		Reviews: reviews, WriterUID: "writer-uid", WriterIdentities: []string{"writer"},
+		Reviews: reviews, WriterUIDs: []string{"writer-uid"}, WriterIdentities: []string{"writer"},
 		ClusterName: "service", Namespace: "default", DomainSuffix: "public.example.com", DelegationZone: "acme.example.com",
 	}
 	target := &certificates.TLSCertificate{

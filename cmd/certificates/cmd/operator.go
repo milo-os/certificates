@@ -119,8 +119,8 @@ func (f issuanceFlags) projects() (map[multicluster.ClusterName]string, error) {
 
 func (f issuanceFlags) validate() error {
 	managed := f.managedIssuance
-	if f.managedIssuanceKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(managed.WriterIdentities) != 0 || managed.WriterUID != "" {
-		if f.managedIssuanceKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(managed.WriterIdentities) != 1 || strings.TrimSpace(managed.WriterUID) == "" {
+	if f.managedIssuanceKubeconfig != "" || managed.ClusterName != "" || managed.Namespace != "" || managed.DomainSuffix != "" || len(managed.WriterIdentities) != 0 || len(managed.WriterUIDs) != 0 {
+		if f.managedIssuanceKubeconfig == "" || managed.ClusterName == "" || managed.Namespace == "" || managed.DomainSuffix == "" || len(managed.WriterIdentities) == 0 || len(managed.WriterUIDs) == 0 {
 			return errors.New("all --managed-issuance-* flags are required together")
 		}
 		if f.dns01ClusterIssuer == "" || f.dns01DelegationZone == "" {
@@ -135,6 +135,11 @@ func (f issuanceFlags) validate() error {
 		for _, identity := range managed.WriterIdentities {
 			if strings.TrimSpace(identity) == "" {
 				return errors.New("managed service writer identities must not be empty")
+			}
+		}
+		for _, uid := range managed.WriterUIDs {
+			if strings.TrimSpace(uid) == "" {
+				return errors.New("managed service writer UIDs must not be empty")
 			}
 		}
 	}
@@ -391,8 +396,8 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.managedIssuance.ClusterName, "managed-issuance-cluster-name", "", "Exact trusted service Project name in Milo discovery and admission context.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.Namespace, "managed-issuance-namespace", "", "Trusted service Project namespace.")
 	cmd.Flags().StringVar(&issuance.managedIssuance.DomainSuffix, "managed-issuance-domain-suffix", "", "Managed service hostname boundary; live writer authorization is also required.")
-	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterIdentities, "managed-issuance-writer-identities", nil, "Exact usernames permitted to request managed service certificates.")
-	cmd.Flags().StringVar(&issuance.managedIssuance.WriterUID, "managed-issuance-writer-uid", "", "Exact authenticated UID of the dedicated service Project writer.")
+	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterIdentities, "managed-issuance-writer-identities", nil, "Exact usernames permitted to request managed service certificates. Repeat the flag or pass a comma-separated list for several writers.")
+	cmd.Flags().StringSliceVar(&issuance.managedIssuance.WriterUIDs, "managed-issuance-writer-uid", nil, "Exact authenticated UID of a dedicated service Project writer. Repeat the flag or pass a comma-separated list for several writers.")
 
 	zapFlags := flag.NewFlagSet("zap", flag.ContinueOnError)
 	opts.BindFlags(zapFlags)

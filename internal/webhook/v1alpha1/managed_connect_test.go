@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	iam "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -179,5 +181,24 @@ func TestManagedIdentityReplacementAndMutations(t *testing.T) {
 	}
 	if _, err := validator.ValidateDelete(managedRequest(tenant, "service-project"), request); err == nil {
 		t.Fatal("ordinary writer removed managed request")
+	}
+}
+
+func TestOrdinaryWriterRefusedUnderManagedSuffix(t *testing.T) {
+	v := managedValidator()
+	// The configured denied list does not cover the managed suffix, so only
+	// the managed suffix itself can refuse the name.
+	v.DeniedDomainSuffixes = []string{"denied.example.org"}
+	v.WriterIdentities = []string{writer}
+	ordinary := tlsCertificate(certificates.IssuanceModeDNS01, "x.connect.example.net")
+	if _, err := v.ValidateCreate(requestContext(writer, ""), ordinary); !apierrors.IsInvalid(err) {
+		t.Fatalf("ordinary create under the managed suffix: want Invalid, got %v", err)
+	}
+	existing := tlsCertificate(certificates.IssuanceModeDNS01, "fine.example.com")
+	if _, err := v.ValidateCreate(requestContext(writer, ""), existing); err != nil {
+		t.Fatalf("control: ordinary name outside the suffix rejected: %v", err)
+	}
+	if _, err := v.ValidateUpdate(requestContext(writer, ""), existing, ordinary); !apierrors.IsInvalid(err) {
+		t.Fatalf("ordinary rename into the managed suffix: want Invalid, got %v", err)
 	}
 }

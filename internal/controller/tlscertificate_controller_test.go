@@ -592,6 +592,13 @@ var _ = Describe("TLSCertificate reconciler", func() {
 		Eventually(get(tc)).Should(hasCondition(certificatesv1alpha1.ConditionReady, metav1.ConditionTrue, "Issued"))
 	})
 
+	It("refuses an ordinary certificate under the managed suffix", func() {
+		tc := newTLSCertificate(ns, "ordinary-managed-suffix", certificatesv1alpha1.IssuanceModeDNS01, "x."+managedSuffix)
+		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
+		Eventually(get(tc)).Should(hasCondition(certificatesv1alpha1.ConditionAccepted, metav1.ConditionFalse, "InvalidSpec"))
+		Eventually(serviceCertificateExists(certNameFor(tc))).Should(BeFalse())
+	})
+
 	It("rejects names under a denied domain suffix and suspends any existing Certificate", func() {
 		tc := newTLSCertificate(ns, "platform", certificatesv1alpha1.IssuanceModeAuto, "app.datumproxy.net")
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())

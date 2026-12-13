@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -32,6 +33,7 @@ import (
 	mcclusters "sigs.k8s.io/multicluster-runtime/providers/clusters"
 
 	certificatesv1alpha1 "go.miloapis.com/certificates/api/v1alpha1"
+	"go.miloapis.com/certificates/internal/managedissuance"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -211,6 +213,7 @@ var _ = BeforeSuite(func() {
 		DNS01ClusterIssuer:        dns01Issuer,
 		DNS01DelegationZone:       delegationZone,
 		DeniedDomainSuffixes:      []string{"datumproxy.net"},
+		ManagedIssuance:           suiteManagedIssuance(),
 		MaxConcurrentReconciles:   2,
 		Resolver:                  resolver,
 		DelegationRecheckInterval: 200 * time.Millisecond,
@@ -328,6 +331,7 @@ func startSeparateCertManager() {
 		DNS01ClusterIssuer:        dns01Issuer,
 		DNS01DelegationZone:       delegationZone,
 		DeniedDomainSuffixes:      []string{"datumproxy.net"},
+		ManagedIssuance:           suiteManagedIssuance(),
 		MaxConcurrentReconciles:   2,
 		Resolver:                  resolver,
 		DelegationRecheckInterval: 200 * time.Millisecond,
@@ -354,3 +358,15 @@ var _ = AfterSuite(func() {
 	Expect(testEnvCM.Stop()).To(Succeed())
 	Expect(testEnvE.Stop()).To(Succeed())
 })
+
+// managedSuffix is the hostname boundary the suite reserves for managed
+// issuance. No managed writer exists in the suite, so managed certificates are
+// refused; ordinary certificates under the suffix must be refused too.
+const managedSuffix = "connect.example.net"
+
+func suiteManagedIssuance() *managedissuance.Authorizer {
+	return &managedissuance.Authorizer{
+		Reviews: fake.NewClientBuilder().Build(), WriterIdentities: []string{"managed-writer"}, WriterUID: "suite-writer-uid",
+		ClusterName: "no-such-project", Namespace: "no-such-namespace", DomainSuffix: managedSuffix, DelegationZone: delegationZone,
+	}
+}

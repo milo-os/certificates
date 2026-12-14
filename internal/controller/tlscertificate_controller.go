@@ -40,6 +40,7 @@ import (
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	certificatesv1alpha1 "go.miloapis.com/certificates/api/v1alpha1"
+	"go.miloapis.com/certificates/internal/managedissuance"
 	"go.miloapis.com/certificates/internal/validation"
 )
 
@@ -78,6 +79,7 @@ var knownConditions = []string{
 // ProjectNamespaces or else in CertificateNamespace. The issued key pair stays
 // on the cert-manager cluster and is never written to a project.
 type TLSCertificateReconciler struct {
+	ManagedIssuance      *managedissuance.Authorizer
 	CertificateNamespace string
 	// ProjectNamespaces gives a project its own namespace for its Certificates,
 	// issued key pairs and anchors. Delegation anchors stay in
@@ -215,6 +217,14 @@ func (r *TLSCertificateReconciler) computeStatus(
 	}
 
 	issuer, reason, msg := r.issuerFor(tc, mode)
+	if tc.Spec.ManagedWriterUID != "" {
+		result.RequeueAfter = r.delegationRecheckInterval()
+		if err := r.ManagedIssuance.Verify(ctx, tc, string(clusterName), true); err != nil {
+			issuer, reason, msg = "", managedDenialReason(ctx, err), err.Error()
+		} else {
+			issuer, reason, msg = r.issuerForSuffixes(tc, mode, []string{r.DNS01DelegationZone})
+		}
+	}
 	if issuer == "" {
 		if err := r.suspend(ctx, cert); err != nil {
 			return ctrl.Result{}, err
@@ -319,7 +329,15 @@ func (r *TLSCertificateReconciler) computeStatus(
 }
 
 func (r *TLSCertificateReconciler) issuerFor(tc *certificatesv1alpha1.TLSCertificate, mode certificatesv1alpha1.ChallengeType) (string, string, string) {
-	if errs := validation.ValidateSpec(tc.Spec, field.NewPath("spec"), r.deniedSuffixes()); len(errs) > 0 {
+	denied := r.deniedSuffixes()
+	if r.ManagedIssuance != nil {
+		denied = append(slices.Clone(denied), r.ManagedIssuance.DomainSuffix)
+	}
+	return r.issuerForSuffixes(tc, mode, denied)
+}
+
+func (r *TLSCertificateReconciler) issuerForSuffixes(tc *certificatesv1alpha1.TLSCertificate, mode certificatesv1alpha1.ChallengeType, denied []string) (string, string, string) {
+	if errs := validation.ValidateSpec(tc.Spec, field.NewPath("spec"), denied); len(errs) > 0 {
 		return "", "InvalidSpec", truncate(errs.ToAggregate().Error())
 	}
 	switch mode {
@@ -618,6 +636,7 @@ func (r *TLSCertificateReconciler) syncIssued(
 
 	notBefore, notAfter := metav1.NewTime(leaf.NotBefore), metav1.NewTime(leaf.NotAfter)
 	tc.Status.NotBefore, tc.Status.NotAfter = &notBefore, &notAfter
+	tc.Status.CertificateRevision = certificatesv1alpha1.CertificateRevision(leaf.Raw)
 
 	if !time.Now().Before(leaf.NotAfter) {
 		r.setCondition(tc, certificatesv1alpha1.ConditionReady, metav1.ConditionFalse, "Expired", "The certificate has expired.")
@@ -863,4 +882,27 @@ func upstreamRequest(labels map[string]string) (mcreconcile.Request, bool) {
 			Name:      labels[downstreamclient.UpstreamOwnerNameLabel],
 		}},
 	}, true
+}
+
+// managedDenialReason names the Accepted=False reason for a failed managed
+// authorization and logs it at a level that fits the cause. A withdrawn
+// writer is an expected outcome; an unreachable or failing review is not.
+// Issuance is suspended in every case.
+func managedDenialReason(ctx context.Context, err error) string {
+	var review *managedissuance.ReviewError
+	if !errors.As(err, &review) {
+		return "ManagedAuthorizationDenied"
+	}
+	logger := log.FromContext(ctx)
+	switch review.Class {
+	case managedissuance.ReviewUnavailable:
+		logger.Error(review.Cause, "managed writer access review unavailable; issuance suspended")
+		return "ManagedAuthorizationUnavailable"
+	case managedissuance.ReviewEvaluationFailed:
+		logger.Error(review.Cause, "managed writer access review failed to evaluate; issuance suspended")
+		return "ManagedAuthorizationEvaluationFailed"
+	default:
+		logger.Info("managed writer is no longer authorized; issuance suspended", "reason", review.Cause.Error())
+		return "ManagedAuthorizationDenied"
+	}
 }

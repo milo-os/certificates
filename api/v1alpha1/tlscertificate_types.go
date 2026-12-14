@@ -98,7 +98,14 @@ const (
 // TLSCertificateSpec defines the desired state of TLSCertificate.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.issuance) || self.issuance != 'HTTP01' || !self.dnsNames.exists(n, n.startsWith('*.'))",message="wildcard names require DNS01 or Auto issuance"
+// +kubebuilder:validation:XValidation:rule="has(self.managedWriterUID) == has(oldSelf.managedWriterUID)",message="managedWriterUID is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.managedWriterUID) || self.managedWriterUID == oldSelf.managedWriterUID",message="managedWriterUID is immutable"
 type TLSCertificateSpec struct {
+	// ManagedWriterUID identifies the project-scoped writer that created this
+	// certificate through managed issuance. It is immutable once set.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	ManagedWriterUID string `json:"managedWriterUID,omitempty"`
 	// DNSNames are the hostnames the certificate covers. Each name is a
 	// lowercase RFC 1123 hostname. A name may start with a single "*." label
 	// to cover exactly one additional label; "*" is not allowed anywhere else.
@@ -175,6 +182,10 @@ type ACMEChallenge struct {
 
 // TLSCertificateStatus defines the observed state of TLSCertificate.
 type TLSCertificateStatus struct {
+	// CertificateRevision is the hex SHA-256 digest of the issued leaf certificate (DER).
+	// +optional
+	// +kubebuilder:validation:Pattern=`^[a-f0-9]{64}$`
+	CertificateRevision string `json:"certificateRevision,omitempty"`
 	// Issuance is the resolved issuance mode.
 	//
 	// +optional

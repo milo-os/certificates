@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 
 	"go.miloapis.com/certificates/internal/config"
+	"go.miloapis.com/certificates/internal/controller"
 	"go.miloapis.com/certificates/internal/managedissuance"
 )
 
@@ -193,6 +194,58 @@ func TestProjectCertificateNamespaces(t *testing.T) {
 			}
 			if !tt.wantErr && !maps.Equal(got, tt.want) {
 				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDomainCertificateReaders(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		values []string
+		want   []controller.CertificateReader
+	}{
+		{"unset", nil, nil},
+		{"shared namespace", []string{"project-a/edge.example.com=edge-reader"}, []controller.CertificateReader{
+			{Project: "project-a", Suffix: "edge.example.com", Namespace: "certificates-system", Role: "edge-reader"},
+		}},
+		{"project namespace", []string{"project-b/edge.example.com=edge:reader"}, []controller.CertificateReader{
+			{Project: "project-b", Suffix: "edge.example.com", Namespace: "certificates-b", Role: "edge:reader"},
+		}},
+		{"same Role name in two namespaces", []string{"project-a/edge.example.com=reader", "project-b/edge.example.com=reader"}, []controller.CertificateReader{
+			{Project: "project-a", Suffix: "edge.example.com", Namespace: "certificates-system", Role: "reader"},
+			{Project: "project-b", Suffix: "edge.example.com", Namespace: "certificates-b", Role: "reader"},
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := issuanceFlags{certificateNamespace: "certificates-system", projectNamespaces: []string{"project-b=certificates-b"}, domainReaders: tt.values}
+			got, err := f.readers()
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Fatalf("readers() = %v, %v, want %v", got, err, tt.want)
+			}
+			if err := f.validate(); err != nil {
+				t.Fatalf("validate() = %v", err)
+			}
+		})
+	}
+	for name, values := range map[string][]string{
+		"no Role":            {"project-a/edge.example.com"},
+		"empty Role":         {"project-a/edge.example.com="},
+		"Role with a slash":  {"project-a/edge.example.com=a/b"},
+		"no project":         {"/edge.example.com=reader"},
+		"no suffix":          {"project-a=reader"},
+		"empty suffix":       {"project-a/=reader"},
+		"single label":       {"project-a/com=reader"},
+		"leading dot":        {"project-a/.example.com=reader"},
+		"wildcard":           {"project-a/*.example.com=reader"},
+		"upper case":         {"project-a/Edge.example.com=reader"},
+		"one Role for two":   {"project-a/edge.example.com=reader", "project-a/web.example.com=reader"},
+		"Role across owners": {"project-a/edge.example.com=reader", "project-c/edge.example.com=reader"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := issuanceFlags{certificateNamespace: "certificates-system", projectNamespaces: []string{"project-b=certificates-b"}, domainReaders: values}
+			if err := f.validate(); err == nil {
+				t.Fatalf("validate() accepted %q", values)
 			}
 		})
 	}

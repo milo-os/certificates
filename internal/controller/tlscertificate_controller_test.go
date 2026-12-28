@@ -607,7 +607,7 @@ var _ = Describe("TLSCertificate reconciler", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: serviceNamespace,
 				Name:      certName,
-				Labels:    map[string]string{UpstreamUIDLabel: string(tc.UID)},
+				Labels:    serviceLabels(projectA, tc),
 			},
 			Spec: cmv1.CertificateSpec{
 				SecretName: certName,

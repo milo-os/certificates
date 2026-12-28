@@ -245,6 +245,10 @@ func (r *TLSCertificateReconciler) computeStatus(
 		apimeta.RemoveStatusCondition(&tc.Status.Conditions, certificatesv1alpha1.ConditionDNSDelegationReady)
 		r.setCondition(tc, certificatesv1alpha1.ConditionIssuing, metav1.ConditionFalse, "NotAccepted", "Issuance and renewal are suspended because the spec was not accepted.")
 		r.setCondition(tc, certificatesv1alpha1.ConditionReady, metav1.ConditionFalse, "NotAccepted", "The spec was not accepted.")
+		if _, err := r.ensureAnchor(ctx, clusterName, tc, namespace, certName); err != nil {
+			// Not returned: the refusal must still reach the status.
+			log.FromContext(ctx).Error(err, "ensuring anchor of a refused certificate", "certificate", certName)
+		}
 		return result, nil
 	}
 	r.setCondition(tc, certificatesv1alpha1.ConditionAccepted, metav1.ConditionTrue, "Accepted", fmt.Sprintf("Issuing with %s.", mode))

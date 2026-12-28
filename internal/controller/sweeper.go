@@ -55,9 +55,11 @@ type OrphanSweeper struct {
 	// DomainNamespaces lists the namespaces of domains that are kept apart, as
 	// on TLSCertificateReconciler. Each one is swept too.
 	DomainNamespaces []DomainNamespace
-	CertManager      cluster.Cluster
-	Interval         time.Duration
-	GracePeriod      time.Duration
+	// RetiredNamespaces are swept as on TLSCertificateReconciler.
+	RetiredNamespaces []string
+	CertManager       cluster.Cluster
+	Interval          time.Duration
+	GracePeriod       time.Duration
 
 	// missingSince records when each resource, keyed by namespace/name, was
 	// first found orphaned.
@@ -86,7 +88,7 @@ func (s *OrphanSweeper) Start(ctx context.Context) error {
 	}
 }
 
-// Sweep runs one pass over the service namespace and every project and domain namespace.
+// Sweep runs one pass over the service namespace and every other certificate namespace.
 func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	if s.missingSince == nil {
 		s.missingSince = map[string]time.Time{}
@@ -107,7 +109,7 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	// are still swept, but pruning is skipped so the grace period of what it
 	// holds is not reset.
 	complete := true
-	for _, namespace := range CertificateNamespaces(s.CertificateNamespace, s.ProjectNamespaces, s.DomainNamespaces) {
+	for _, namespace := range CertificateNamespaces(s.CertificateNamespace, s.ProjectNamespaces, s.DomainNamespaces, s.RetiredNamespaces) {
 		if err := s.sweepCertificates(ctx, namespace, seen, &errs, now(), grace); err != nil {
 			errs = append(errs, fmt.Errorf("listing namespace %s: %w", namespace, err))
 			complete = false

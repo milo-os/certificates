@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -73,6 +74,7 @@ type issuanceFlags struct {
 	certificateNamespace      string
 	projectNamespaces         []string
 	domainNamespaces          []string
+	retiredNamespaces         []string
 	http01ClusterIssuer       string
 	dns01ClusterIssuer        string
 	dns01DelegationZone       string
@@ -161,6 +163,23 @@ func (f issuanceFlags) domains() ([]controller.DomainNamespace, error) {
 	return domains, nil
 }
 
+// checkRetired validates --retired-certificate-namespace: namespaces no other
+// flag uses.
+func (f issuanceFlags) checkRetired(inUse []string) error {
+	for i, namespace := range f.retiredNamespaces {
+		if errs := kvalidation.IsDNS1123Label(namespace); len(errs) > 0 {
+			return fmt.Errorf("--retired-certificate-namespace %q: %s", namespace, strings.Join(errs, "; "))
+		}
+		if slices.Contains(inUse, namespace) {
+			return fmt.Errorf("--retired-certificate-namespace %q: another flag still uses this namespace", namespace)
+		}
+		if slices.Contains(f.retiredNamespaces[:i], namespace) {
+			return fmt.Errorf("--retired-certificate-namespace %q is listed twice", namespace)
+		}
+	}
+	return nil
+}
+
 func (f issuanceFlags) validate() error {
 	managed := f.managedIssuance
 	writers, err := f.writers()
@@ -184,7 +203,15 @@ func (f issuanceFlags) validate() error {
 	if f.certificateNamespace == "" {
 		return errors.New("--certificate-namespace is required")
 	}
-	if _, err := f.domains(); err != nil {
+	projects, err := f.projects()
+	if err != nil {
+		return err
+	}
+	domains, err := f.domains()
+	if err != nil {
+		return err
+	}
+	if err := f.checkRetired(controller.CertificateNamespaces(f.certificateNamespace, projects, domains, nil)); err != nil {
 		return err
 	}
 	if (f.dns01ClusterIssuer == "") != (f.dns01DelegationZone == "") {
@@ -299,7 +326,10 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			namespaces := controller.CertificateNamespaces(issuance.certificateNamespace, projectNamespaces, domainNamespaces)
+			namespaces := controller.CertificateNamespaces(issuance.certificateNamespace, projectNamespaces, domainNamespaces, issuance.retiredNamespaces)
+			if err := requireAnchorAccess(ctx, bootstrapClient, namespaces[1:]); err != nil {
+				return err
+			}
 
 			certManager, err := newCertManagerCluster(ctx, serverConfig.CertManagerKubeconfigPath, namespaces)
 			if err != nil {
@@ -347,6 +377,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				CertificateNamespace:    issuance.certificateNamespace,
 				ProjectNamespaces:       projectNamespaces,
 				DomainNamespaces:        domainNamespaces,
+				RetiredNamespaces:       issuance.retiredNamespaces,
 				HTTP01ClusterIssuer:     issuance.http01ClusterIssuer,
 				DNS01ClusterIssuer:      issuance.dns01ClusterIssuer,
 				DNS01DelegationZone:     issuance.dns01DelegationZone,
@@ -365,6 +396,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				CertificateNamespace: issuance.certificateNamespace,
 				ProjectNamespaces:    projectNamespaces,
 				DomainNamespaces:     domainNamespaces,
+				RetiredNamespaces:    issuance.retiredNamespaces,
 				CertManager:          certManager,
 			}); err != nil {
 				return fmt.Errorf("adding orphan sweeper: %w", err)
@@ -414,9 +446,11 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&issuance.certificateNamespace, "certificate-namespace", "certificates-system",
 		"Namespace that holds the cert-manager Certificates and issued Secrets backing every TLSCertificate on the cert-manager cluster, and delegation anchors on the local cluster, except for those given another namespace with --project-certificate-namespace or --domain-certificate-namespace.")
 	cmd.Flags().StringArrayVar(&issuance.projectNamespaces, "project-certificate-namespace", nil,
-		"<project>=<namespace>: keep that project's cert-manager Certificates and issued Secrets on the cert-manager cluster, and their anchors on the local cluster, in a namespace of its own, so access to the project's keys does not reach any other project's. Repeat for each project. Delegation anchors stay in --certificate-namespace. The namespace must exist on both clusters. Set it before the project issues certificates: resources already stored elsewhere are not moved, and its TLSCertificates are issued again.")
+		"<project>=<namespace>: keep that project's cert-manager Certificates and issued Secrets on the cert-manager cluster, and their anchors on the local cluster, in a namespace of its own, so access to the project's keys does not reach any other project's. Repeat for each project. Delegation anchors stay in --certificate-namespace. The namespace must exist on both clusters. Certificates already stored elsewhere are issued again there, all at once.")
 	cmd.Flags().StringArrayVar(&issuance.domainNamespaces, "domain-certificate-namespace", nil,
-		"<project>/<suffix>=<namespace>: keep that project's certificates in a namespace of their own when every name is beneath the suffix, ahead of --project-certificate-namespace. Certificates with any other name, and other projects' certificates, are not affected. Repeat for each suffix. The namespace must exist on both clusters. Matching certificates already stored elsewhere are issued again there; the stored ones stay in place, and are reported until then.")
+		"<project>/<suffix>=<namespace>: keep that project's certificates in a namespace of their own when every name is beneath the suffix, ahead of --project-certificate-namespace. Certificates with any other name, and other projects' certificates, are not affected. Repeat for each suffix. The namespace must exist on both clusters. Matching certificates already stored elsewhere are issued again there, all at once. When you remove or rename the namespace, list it in --retired-certificate-namespace.")
+	cmd.Flags().StringArrayVar(&issuance.retiredNamespaces, "retired-certificate-namespace", nil,
+		"A namespace that --project-certificate-namespace or --domain-certificate-namespace named before. Repeat for each. Renewal stops there at once, and each certificate is removed from it once it is stored in its present namespace. The service does not know about a namespace that no flag names, and leaves its certificates renewing.")
 	cmd.Flags().StringVar(&issuance.http01ClusterIssuer, "http01-cluster-issuer", "",
 		"cert-manager ClusterIssuer used for HTTP01 issuance. HTTP01 TLSCertificates are not accepted when empty.")
 	cmd.Flags().StringVar(&issuance.dns01ClusterIssuer, "dns01-cluster-issuer", "",
@@ -532,6 +566,19 @@ func requireNamespace(ctx context.Context, reader client.Reader, namespace strin
 	}
 	if err != nil {
 		return fmt.Errorf("checking namespace %q on the cert-manager cluster: %w", namespace, err)
+	}
+	return nil
+}
+
+// requireAnchorAccess checks that each namespace exists on the local cluster
+// and that the service may write its anchors there. A dry run needs no
+// permission beyond the ones the service uses anyway.
+func requireAnchorAccess(ctx context.Context, c client.Client, namespaces []string) error {
+	for _, namespace := range namespaces {
+		probe := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{GenerateName: "certificates-startup-check-", Namespace: namespace}}
+		if err := c.Create(ctx, probe, client.DryRunAll); err != nil {
+			return fmt.Errorf("checking access to certificate namespace %q on the local cluster: %w", namespace, err)
+		}
 	}
 	return nil
 }

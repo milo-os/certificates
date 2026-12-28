@@ -151,16 +151,17 @@ discovery names its control plane.
 
 - The namespace holds the project's cert-manager Certificates, Orders,
   Challenges and issued Secrets on the cert-manager cluster, and its
-  per-certificate anchors on the local cluster. Create it on both. With a
-  separate cert-manager cluster the operator refuses to start while it is
-  missing there.
+  per-certificate anchors on the local cluster. Create it on both. The operator
+  refuses to start while it is missing on either, or while it may not create
+  ConfigMaps there on the local cluster.
 - Delegation anchors stay in `--certificate-namespace`, so a project's DNS01
   delegation targets do not change when it gets a namespace.
-- Set the mapping before the project issues certificates. Resources already
-  stored in another namespace are not moved: the project's TLSCertificates are
-  issued again in the new namespace, and the old resources, including their
-  key pairs, stay until removed by hand. Remove them, or whoever can read the
-  old namespace can still read those keys.
+- Set the mapping before the project issues certificates if you can. Otherwise
+  its TLSCertificates are issued again in the new namespace, and the old
+  resources, including their key pairs, stay in the shared one until removed by
+  hand. Remove them, or whoever can read the old namespace can still read those
+  keys. See
+  [Changing the certificate namespaces](#changing-the-certificate-namespaces).
 
 ## Domain certificate namespaces
 
@@ -199,28 +200,52 @@ when a value is malformed, when the suffix is not a lowercase domain with at
 least two labels, when two suffixes of one project overlap, or when the
 namespace is `--certificate-namespace` or is given to anything else.
 
+See [Changing the certificate namespaces](#changing-the-certificate-namespaces)
+before you set, change or remove the flag on a service that already holds
+certificates.
+
+## Changing the certificate namespaces
+
 `dnsNames` is immutable, so a certificate changes namespace only when the flags
-change. When a new value starts to match a certificate already stored in the
-project's namespace or the shared one:
+change. The service then finds what it stored earlier in every namespace the
+flags name, and in the shared one. It never copies a key pair between
+namespaces.
 
-1. The service requests the certificate again in the new namespace. It never
-   copies a key pair between namespaces. Every matching certificate is requested
-   at once, so check the ACME server's rate limits first.
-2. Until that is issued, `Ready` and `status.certificateRevision` keep
-   describing the earlier certificate. Then the revision changes to the new
-   one. A consumer pointed at the new namespace finds no Secret there until
-   then and must retry.
-3. The earlier Certificate, key pair and anchor stay, and cert-manager keeps
-   renewing the earlier Certificate. The service removes them only when the
-   `TLSCertificate` itself is deleted. If issuance is suspended, for example
-   because the writer lost its authorization, it also deletes the earlier
-   Certificate, as it would have without the flag, and keeps the key pair.
-4. Clean up by hand once each stored Secret exists in the new namespace and
-   consumers read it there. Delete the earlier Certificates first and their
-   Secrets after, or cert-manager issues the Secrets again.
+1. It requests each affected certificate again in its new namespace, all at
+   once. Check the ACME server's rate limits first.
+2. Until the new certificate is stored, `Ready` and
+   `status.certificateRevision` describe the latest usable one stored
+   elsewhere. After that they describe the new one, so a consumer that checks
+   the revision must read the new namespace from then on. `Ready` does not show
+   whether the move is done: look for the stored Secret in the new namespace.
+3. What happens to the earlier copy depends on where it is:
+   - In the shared namespace or the project's own, it stays. cert-manager keeps
+     renewing its Certificate and the service keeps storing the renewals until
+     someone removes the copy.
+   - In any other namespace, for example after a suffix was narrowed or the
+     namespace was given to another project, it is outside what that namespace
+     is for. The service deletes the Certificate there at once, so nothing is
+     renewed, and removes the key pairs and the anchor once the certificate is
+     stored in its new namespace.
+4. Deleting the `TLSCertificate` removes every copy. Suspending it deletes every
+   cert-manager Certificate and keeps the stored key pairs.
 
-Until the clean-up, removing the flag goes back to the earlier certificate.
-Resources left in a namespace that no flag names are not swept.
+**Clean up** a copy that stays once the stored Secret exists in the new
+namespace and consumers read it there. Delete the Certificate first and its
+Secrets after, or cert-manager issues the Secrets again.
+
+**Retire** a namespace when no mapping names it any more, by listing it in
+`--retired-certificate-namespace`. The service issues nothing there and empties
+it as in step 3. Point consumers at the new namespace first. Keep the
+namespace and the service's permissions in it until it holds nothing of the
+service, then drop the flag. A namespace that no flag names is unknown to the
+service: its Certificates keep renewing, even after their `TLSCertificate` is
+deleted.
+
+Going back works the same way. Remove the mapping and retire its namespace. If
+the earlier copy is still there it is used at once. If it was cleaned up, the
+certificate is issued again, and a consumer finds no Secret in the earlier
+namespace until then.
 
 ## Platform consumer contract
 
@@ -318,6 +343,7 @@ Secrets. When that Project also holds other certificates, use
 | `--certificate-namespace` | `certificates-system` | Namespace holding the service-side Certificates and issued Secrets on the cert-manager cluster, and delegation tokens on the local cluster |
 | `--project-certificate-namespace` | none | `<project>=<namespace>`, repeatable. Keeps that project's Certificates, issued Secrets and anchors in a namespace of its own. See [Project certificate namespaces](#project-certificate-namespaces) |
 | `--domain-certificate-namespace` | none | `<project>/<suffix>=<namespace>`, repeatable. Keeps that project's certificates for names beneath the suffix in a namespace of their own, ahead of `--project-certificate-namespace`. See [Domain certificate namespaces](#domain-certificate-namespaces) |
+| `--retired-certificate-namespace` | none | A namespace one of the two flags above named before, repeatable. The service issues nothing there and empties it. See [Changing the certificate namespaces](#changing-the-certificate-namespaces) |
 | `--http01-cluster-issuer` | empty | cert-manager ClusterIssuer for HTTP01. HTTP01 requests are not accepted when empty |
 | `--dns01-cluster-issuer` | empty | cert-manager ClusterIssuer for DNS01. It must follow CNAMEs (`cnameStrategy: Follow`) and be able to write only to the delegation zone |
 | `--dns01-delegation-zone` | empty | Zone the DNS01 issuer writes challenge records into. Required with `--dns01-cluster-issuer` |

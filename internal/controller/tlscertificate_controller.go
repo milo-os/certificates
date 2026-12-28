@@ -84,15 +84,15 @@ type TLSCertificateReconciler struct {
 	CertificateNamespace string
 	// ProjectNamespaces gives a project its own namespace for its Certificates,
 	// issued key pairs and anchors. Delegation anchors stay in
-	// CertificateNamespace. Set a project's entry before it issues
-	// certificates: resources already stored in another namespace are not
-	// moved.
+	// CertificateNamespace. Resources already stored in another namespace are
+	// not moved: the certificate is issued again.
 	ProjectNamespaces map[multicluster.ClusterName]string
 	// DomainNamespaces gives one project's names beneath a suffix their own
-	// namespace, ahead of ProjectNamespaces. A certificate stored before its
-	// entry was set is issued again there; the earlier one keeps being
-	// reported until then and is left in place.
-	DomainNamespaces     []DomainNamespace
+	// namespace, ahead of ProjectNamespaces.
+	DomainNamespaces []DomainNamespace
+	// RetiredNamespaces were certificate namespaces before. Nothing is issued
+	// there, and what they still hold is removed once it is stored elsewhere.
+	RetiredNamespaces    []string
 	HTTP01ClusterIssuer  string
 	DNS01ClusterIssuer   string
 	DNS01DelegationZone  string
@@ -120,17 +120,6 @@ func (r *TLSCertificateReconciler) namespaceFor(clusterName multicluster.Cluster
 		}
 	}
 	return certificateNamespace(r.CertificateNamespace, r.ProjectNamespaces, clusterName)
-}
-
-// previousNamespaceFor returns the namespace that held tc's resources before
-// an entry in DomainNamespaces applied to it, or an empty string when none
-// does.
-func (r *TLSCertificateReconciler) previousNamespaceFor(clusterName multicluster.ClusterName, tc *certificatesv1alpha1.TLSCertificate) string {
-	previous := certificateNamespace(r.CertificateNamespace, r.ProjectNamespaces, clusterName)
-	if previous == r.namespaceFor(clusterName, tc) {
-		return ""
-	}
-	return previous
 }
 
 func (r *TLSCertificateReconciler) certManagerCluster() cluster.Cluster {
@@ -202,7 +191,6 @@ func (r *TLSCertificateReconciler) computeStatus(
 ) (ctrl.Result, error) {
 	cmClient := r.certManagerCluster().GetClient()
 	namespace := r.namespaceFor(clusterName, tc)
-	previous := r.previousNamespaceFor(clusterName, tc)
 
 	mode := validation.ResolveIssuance(tc.Spec)
 	var conditions []metav1.Condition
@@ -234,8 +222,9 @@ func (r *TLSCertificateReconciler) computeStatus(
 		return result, nil
 	}
 
-	anchor, err := r.ensureAnchor(ctx, clusterName, tc, namespace, certName)
-	if err != nil {
+	// Suspension comes before anything that writes to namespace, so a problem
+	// there never keeps a certificate renewing that should not.
+	if err := r.suspendMisplaced(ctx, clusterName, tc, namespace, certName); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -249,10 +238,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 		}
 	}
 	if issuer == "" {
-		if err := r.suspend(ctx, cert); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.suspendPrevious(ctx, tc, previous, certName); err != nil {
+		if err := r.suspendIn(ctx, tc, certName, r.allNamespaces()); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.setCondition(tc, certificatesv1alpha1.ConditionAccepted, metav1.ConditionFalse, reason, msg)
@@ -262,6 +248,11 @@ func (r *TLSCertificateReconciler) computeStatus(
 		return result, nil
 	}
 	r.setCondition(tc, certificatesv1alpha1.ConditionAccepted, metav1.ConditionTrue, "Accepted", fmt.Sprintf("Issuing with %s.", mode))
+
+	anchor, err := r.ensureAnchor(ctx, clusterName, tc, namespace, certName)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	issue := true
 	if mode == certificatesv1alpha1.ChallengeTypeDNS01 {
@@ -291,7 +282,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 		}
 		delegationUnconfirmedSeconds.WithLabelValues(string(clusterName), tc.Namespace, tc.Name).Set(unconfirmed.Seconds())
 		if suspend {
-			if err := r.suspendPrevious(ctx, tc, previous, certName); err != nil {
+			if err := r.suspendIn(ctx, tc, certName, r.otherNamespaces(namespace)); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -347,7 +338,7 @@ func (r *TLSCertificateReconciler) computeStatus(
 			"Issuance and renewal start once the DNS delegation records resolve.")
 	}
 
-	notAfter, err := r.syncIssued(ctx, tc, namespace, previous, certName)
+	notAfter, err := r.syncIssued(ctx, clusterName, tc, namespace, certName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -397,25 +388,6 @@ func (r *TLSCertificateReconciler) suspend(ctx context.Context, cert *cmv1.Certi
 	}
 	log.FromContext(ctx).Info("suspended certificate", "certificate", cert.Name)
 	return nil
-}
-
-// suspendPrevious suspends the cert-manager Certificate tc left in previous,
-// so issuance that is no longer allowed does not go on there.
-func (r *TLSCertificateReconciler) suspendPrevious(ctx context.Context, tc *certificatesv1alpha1.TLSCertificate, previous, certName string) error {
-	if previous == "" {
-		return nil
-	}
-	var cert cmv1.Certificate
-	if err := r.certManagerCluster().GetClient().Get(ctx, types.NamespacedName{Namespace: previous, Name: certName}, &cert); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("getting previous certificate %s: %w", certName, err)
-	}
-	if cert.Labels[UpstreamUIDLabel] != string(tc.UID) {
-		return nil
-	}
-	return r.suspend(ctx, &cert)
 }
 
 func (r *TLSCertificateReconciler) ensureCertificate(
@@ -659,21 +631,30 @@ func sameNames(sans []string, names []certificatesv1alpha1.DNSName) bool {
 }
 
 // syncIssued stores the latest valid issuance on the service side and reports
-// readiness. Until namespace holds one, it reports the certificate already
-// stored in previous, if any, so a move does not make tc unready. It returns
-// the leaf's expiry.
+// readiness. While namespace holds none, it reports the latest one stored in
+// another namespace, so a move does not make tc unready. It returns the leaf's
+// expiry.
 func (r *TLSCertificateReconciler) syncIssued(
 	ctx context.Context,
+	clusterName multicluster.ClusterName,
 	tc *certificatesv1alpha1.TLSCertificate,
-	namespace, previous, certName string,
+	namespace, certName string,
 ) (*metav1.Time, error) {
 	stored, err := r.storeIssued(ctx, tc, namespace, certName)
 	if err != nil {
 		return nil, err
 	}
-	if stored == nil && previous != "" {
-		if stored, err = r.previouslyStored(ctx, tc, previous, certName); err != nil {
+	_, ok := usable(stored, tc)
+	if err := r.settleCopies(ctx, clusterName, tc, namespace, certName, ok); err != nil {
+		return nil, err
+	}
+	if !ok {
+		other, err := r.newestCopy(ctx, tc, namespace, certName)
+		if err != nil {
 			return nil, err
+		}
+		if other != nil {
+			stored = other
 		}
 	}
 	if stored == nil || stored.Labels[UpstreamUIDLabel] != string(tc.UID) {
@@ -702,22 +683,6 @@ func (r *TLSCertificateReconciler) syncIssued(
 
 	r.setCondition(tc, certificatesv1alpha1.ConditionReady, metav1.ConditionTrue, "Issued", "The certificate has been issued.")
 	return &notAfter, nil
-}
-
-// previouslyStored returns the valid certificate for tc stored in previous, or
-// nil. It only reads: a key pair is never copied between namespaces.
-func (r *TLSCertificateReconciler) previouslyStored(ctx context.Context, tc *certificatesv1alpha1.TLSCertificate, previous, certName string) (*corev1.Secret, error) {
-	var secret corev1.Secret
-	if err := r.certManagerCluster().GetClient().Get(ctx, types.NamespacedName{Namespace: previous, Name: certName}, &secret); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("getting previously stored secret: %w", err)
-	}
-	if _, ok := validIssued(&secret, tc); !ok {
-		return nil, nil
-	}
-	return &secret, nil
 }
 
 func parseLeaf(certPEM []byte) (*x509.Certificate, error) {
@@ -749,17 +714,13 @@ func tlsData(issued *corev1.Secret) map[string][]byte {
 	return data
 }
 
-// finalize removes the service-side resources, including any left in the
-// namespace that held them before.
+// finalize removes the service-side resources, including copies left in
+// other namespaces.
 func (r *TLSCertificateReconciler) finalize(ctx context.Context, cl cluster.Cluster, clusterName multicluster.ClusterName, tc *certificatesv1alpha1.TLSCertificate, certName string) error {
 	if !controllerutil.ContainsFinalizer(tc, tlsCertificateFinalizer) {
 		return nil
 	}
-	namespaces := []string{r.namespaceFor(clusterName, tc)}
-	if previous := r.previousNamespaceFor(clusterName, tc); previous != "" {
-		namespaces = append(namespaces, previous)
-	}
-	for _, namespace := range namespaces {
+	for _, namespace := range r.allNamespaces() {
 		if err := deleteServiceResources(ctx, r.certManagerCluster().GetClient(), r.mgr.GetLocalManager().GetClient(), namespace, certName); err != nil {
 			return err
 		}

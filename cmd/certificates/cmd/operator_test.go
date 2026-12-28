@@ -255,6 +255,36 @@ func TestDomainCertificateNamespaces(t *testing.T) {
 	}
 }
 
+func TestRetiredCertificateNamespaces(t *testing.T) {
+	tests := []struct {
+		name    string
+		values  []string
+		wantErr bool
+	}{
+		{name: "none"},
+		{name: "two namespaces", values: []string{"certs-old", "certs-older"}},
+		{name: "empty", values: []string{""}, wantErr: true},
+		{name: "invalid", values: []string{"Certs_Old"}, wantErr: true},
+		{name: "shared namespace", values: []string{"certificates-system"}, wantErr: true},
+		{name: "namespace of a project", values: []string{"certs-a"}, wantErr: true},
+		{name: "namespace of a domain", values: []string{"certs-edge"}, wantErr: true},
+		{name: "listed twice", values: []string{"certs-old", "certs-old"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := issuanceFlags{
+				certificateNamespace: "certificates-system",
+				projectNamespaces:    []string{"project-a=certs-a"},
+				domainNamespaces:     []string{"project-a/edge.example.com=certs-edge"},
+				retiredNamespaces:    tt.values,
+			}
+			if err := f.validate(); (err != nil) != tt.wantErr {
+				t.Fatalf("got err %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestCertManagerClusterSetMovesIssuanceOffTheLocalCache(t *testing.T) {
 	objects := localCacheObjects([]string{"certificates-system"}, true)
 	if !cachesType(objects, &corev1.ConfigMap{}, "certificates-system") {

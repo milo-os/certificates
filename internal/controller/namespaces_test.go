@@ -26,8 +26,8 @@ func TestCertificateNamespace(t *testing.T) {
 
 func TestCertificateNamespaces(t *testing.T) {
 	got := CertificateNamespaces("shared", map[multicluster.ClusterName]string{"b": "certs-b", "a": "certs-a", "c": "shared"},
-		[]DomainNamespace{{Namespace: "certs-edge"}, {Namespace: "certs-a"}, {Namespace: "shared"}})
-	if want := []string{"shared", "certs-a", "certs-b", "certs-edge"}; !slices.Equal(got, want) {
+		[]DomainNamespace{{Namespace: "certs-edge"}, {Namespace: "certs-a"}, {Namespace: "shared"}}, []string{"certs-old", "shared"})
+	if want := []string{"shared", "certs-a", "certs-b", "certs-edge", "certs-old"}; !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }

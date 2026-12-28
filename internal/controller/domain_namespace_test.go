@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 
@@ -118,6 +120,9 @@ type domainMove struct {
 	tc            *certificatesv1alpha1.TLSCertificate
 	name          string
 	firstRevision string
+	issued        int
+	// deny makes every write to this namespace fail.
+	deny string
 }
 
 const (
@@ -137,11 +142,18 @@ func newDomainMove(t *testing.T) *domainMove {
 	}
 	m := &domainMove{
 		t:       t,
-		service: fake.NewClientBuilder().WithScheme(scheme).Build(),
 		project: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.DeepCopy()).Build(),
 		tc:      tc,
 		name:    certificatesv1alpha1.StoredSecretName(tc.UID),
 	}
+	m.service = fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if m.deny != "" && obj.GetNamespace() == m.deny {
+				return errors.New("forbidden")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
 	m.reconciler = &TLSCertificateReconciler{
 		mgr:                  localOnlyManager{local: clientOnlyManager{client: m.service}},
 		CertificateNamespace: moveShared,
@@ -166,10 +178,46 @@ func (m *domainMove) reconcile() {
 	}
 }
 
-// issue writes the Secret cert-manager would write in namespace.
-func (m *domainMove) issue(namespace string) {
+// issue writes the Secret cert-manager would write in namespace, replacing any
+// earlier one, and returns its revision. Each call issues a later certificate.
+func (m *domainMove) issue(namespace string) string {
 	m.t.Helper()
-	if err := m.service.Create(context.Background(), managedIssuedSecret(m.t, issuingSecretName(m.name), namespace, m.tc)); err != nil {
+	m.issued++
+	secret := managedIssuedSecretAt(m.t, issuingSecretName(m.name), namespace, m.tc, time.Now().Add(time.Duration(m.issued-20)*time.Hour))
+	if err := m.service.Delete(context.Background(), secret.DeepCopy()); client.IgnoreNotFound(err) != nil {
+		m.t.Fatal(err)
+	}
+	if err := m.service.Create(context.Background(), secret); err != nil {
+		m.t.Fatal(err)
+	}
+	return revisionOf(m.t, secret)
+}
+
+func revisionOf(t *testing.T, secret *corev1.Secret) string {
+	t.Helper()
+	leaf, err := parseLeaf(secret.Data[corev1.TLSCertKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certificatesv1alpha1.CertificateRevision(leaf.Raw)
+}
+
+func (m *domainMove) assertStored(namespace, revision string) {
+	m.t.Helper()
+	var stored corev1.Secret
+	if !m.exists(namespace, m.name, &stored) {
+		m.t.Fatalf("no stored Secret in %s", namespace)
+	}
+	if got := revisionOf(m.t, &stored); got != revision {
+		m.t.Fatalf("stored revision in %s is %q, want %q", namespace, got, revision)
+	}
+}
+
+// remove deletes every resource of the certificate in namespace, as an
+// operator's clean-up does.
+func (m *domainMove) remove(namespace string) {
+	m.t.Helper()
+	if err := deleteServiceResources(context.Background(), m.service, m.service, namespace, m.name); err != nil {
 		m.t.Fatal(err)
 	}
 }
@@ -252,10 +300,13 @@ func TestDomainNamespaceMovesAnExistingCertificate(t *testing.T) {
 	m.assertHeld(moveShared, true, true, true, true)
 	m.assertHeld(moveDomain, true, true, true, true)
 
-	// Removing the mapping goes back to the certificate that was left in place.
-	m.reconciler.DomainNamespaces = nil
+	// Retiring the namespace goes back to the certificate that was left in
+	// place, and empties the retired namespace.
+	m.reconciler.DomainNamespaces, m.reconciler.RetiredNamespaces = nil, []string{moveDomain}
 	m.reconcile()
 	m.assertReady(m.firstRevision)
+	m.assertHeld(moveShared, true, true, true, true)
+	m.assertHeld(moveDomain, false, false, false, false)
 }
 
 func TestDomainNamespaceDeletionRemovesBothCopies(t *testing.T) {
@@ -332,4 +383,181 @@ func TestDomainNamespaceReplacingTheProjectMappingKeepsTheCertificate(t *testing
 	m.reconcile()
 	m.assertReady(revision)
 	m.assertHeld(moveDomain, true, true, true, true)
+}
+
+func TestDomainNamespaceKeepsStoringRenewalsOfTheEarlierCertificate(t *testing.T) {
+	m := newDomainMove(t)
+	m.reconcile()
+
+	renewed := m.issue(moveShared)
+	m.reconcile()
+	m.assertStored(moveShared, renewed)
+	m.assertReady(renewed)
+
+	moved := m.issue(moveDomain)
+	m.reconcile()
+	rekeyed := m.issue(moveShared)
+	m.reconcile()
+	m.assertStored(moveShared, rekeyed)
+	m.assertStored(moveDomain, moved)
+	m.assertReady(moved)
+}
+
+func TestDomainNamespaceDrainsACertificateThatNoLongerMatches(t *testing.T) {
+	for name, domains := range map[string][]DomainNamespace{
+		"narrower suffix": {{Project: "project-a", Suffix: "eu.edge.example.com", Namespace: moveDomain}},
+		"another suffix":  {{Project: "project-a", Suffix: "other.example.com", Namespace: moveDomain}},
+		"another project": {{Project: "project-b", Suffix: "edge.example.com", Namespace: moveDomain}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newDomainMove(t)
+			m.reconcile()
+			moved := m.issue(moveDomain)
+			m.reconcile()
+			m.remove(moveShared)
+
+			m.reconciler.DomainNamespaces = domains
+			m.reconcile()
+			m.assertReady(moved)
+			m.assertHeld(moveShared, true, false, false, true)
+			m.assertHeld(moveDomain, false, true, true, true)
+
+			back := m.issue(moveShared)
+			m.reconcile()
+			m.assertReady(back)
+			m.assertHeld(moveShared, true, true, true, true)
+			m.assertHeld(moveDomain, false, false, false, false)
+		})
+	}
+}
+
+func TestDomainNamespaceDeletionReachesANamespaceThatNoLongerMatches(t *testing.T) {
+	m := newDomainMove(t)
+	m.reconcile()
+	m.issue(moveDomain)
+	m.reconcile()
+
+	m.reconciler.DomainNamespaces = []DomainNamespace{{Project: "project-b", Suffix: "edge.example.com", Namespace: moveDomain}}
+	if err := m.reconciler.finalize(context.Background(), clientOnlyManager{client: m.project}, "project-a", m.tc, m.name); err != nil {
+		t.Fatal(err)
+	}
+	m.assertHeld(moveShared, false, false, false, false)
+	m.assertHeld(moveDomain, false, false, false, false)
+}
+
+func TestDomainNamespaceSuspendsBeforeItNeedsTheNewNamespace(t *testing.T) {
+	m := newDomainMove(t)
+	m.deny = moveDomain
+	m.reconciler.DeniedDomainSuffixes = []string{"example.com"}
+	m.reconcile()
+	m.assertHeld(moveShared, false, true, true, true)
+	if ready := condition(m.tc, certificatesv1alpha1.ConditionReady); ready == nil || ready.Status != metav1.ConditionFalse {
+		t.Fatalf("a refused certificate still reports ready: %+v", ready)
+	}
+}
+
+func TestDomainNamespaceCarriesTheDelegationHistoryOver(t *testing.T) {
+	m := newDomainMove(t)
+	history := map[string]string{
+		delegationFailuresAnnotation:      "2",
+		delegationFailingSinceAnnotation:  time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		delegationLastConfirmedAnnotation: time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+	}
+	var earlier corev1.ConfigMap
+	if !m.exists(moveShared, m.name, &earlier) {
+		t.Fatal("setup: no anchor")
+	}
+	earlier.Annotations = maps.Clone(history)
+	if err := m.service.Update(context.Background(), &earlier); err != nil {
+		t.Fatal(err)
+	}
+
+	m.reconcile()
+	var anchor corev1.ConfigMap
+	if !m.exists(moveDomain, m.name, &anchor) {
+		t.Fatal("no anchor in the new namespace")
+	}
+	for k, want := range history {
+		if got := anchor.Annotations[k]; got != want {
+			t.Errorf("%s: got %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestDomainNamespaceFindsTheEarlierCopyWhenTheProjectMappingChangesToo(t *testing.T) {
+	m := newDomainMove(t)
+	m.reconciler.ProjectNamespaces = map[multicluster.ClusterName]string{"project-a": "certificates-project-a"}
+	m.reconcile()
+	m.assertReady(m.firstRevision)
+	m.assertHeld(moveShared, true, true, true, true)
+}
+
+func TestRetiredNamespaceServesUntilTheCertificateIsStoredElsewhere(t *testing.T) {
+	m := newDomainMove(t)
+	m.reconcile()
+	moved := m.issue(moveDomain)
+	m.reconcile()
+	m.remove(moveShared)
+
+	m.reconciler.DomainNamespaces, m.reconciler.RetiredNamespaces = nil, []string{moveDomain}
+	m.reconcile()
+	m.assertReady(moved)
+	m.assertHeld(moveShared, true, false, false, true)
+	m.assertHeld(moveDomain, false, true, true, true)
+
+	// A Secret that arrives after renewal stopped is not stored.
+	m.issue(moveDomain)
+	m.reconcile()
+	m.assertStored(moveDomain, moved)
+
+	back := m.issue(moveShared)
+	m.reconcile()
+	m.assertReady(back)
+	m.assertHeld(moveDomain, false, false, false, false)
+}
+
+func TestRetiredNamespaceIsEmptiedOnDeletion(t *testing.T) {
+	m := newDomainMove(t)
+	m.reconcile()
+	m.issue(moveDomain)
+	m.reconcile()
+
+	m.reconciler.DomainNamespaces, m.reconciler.RetiredNamespaces = nil, []string{moveDomain}
+	if err := m.reconciler.finalize(context.Background(), clientOnlyManager{client: m.project}, "project-a", m.tc, m.name); err != nil {
+		t.Fatal(err)
+	}
+	m.assertHeld(moveShared, false, false, false, false)
+	m.assertHeld(moveDomain, false, false, false, false)
+}
+
+func TestDomainNamespaceReplacesAnOutdatedDelegationHistory(t *testing.T) {
+	m := newDomainMove(t)
+	m.reconcile()
+	recent := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	for namespace, at := range map[string]string{
+		moveShared: time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339),
+		moveDomain: recent,
+	} {
+		var anchor corev1.ConfigMap
+		if !m.exists(namespace, m.name, &anchor) {
+			t.Fatalf("setup: no anchor in %s", namespace)
+		}
+		anchor.Annotations = map[string]string{delegationLastConfirmedAnnotation: at}
+		if err := m.service.Update(context.Background(), &anchor); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var anchor corev1.ConfigMap
+	m.reconcile()
+	if !m.exists(moveDomain, m.name, &anchor) || anchor.Annotations[delegationLastConfirmedAnnotation] != recent {
+		t.Fatalf("took over an older record: %v", anchor.Annotations)
+	}
+
+	m.reconciler.DomainNamespaces, m.reconciler.RetiredNamespaces = nil, []string{moveDomain}
+	m.reconcile()
+	anchor = corev1.ConfigMap{}
+	if !m.exists(moveShared, m.name, &anchor) || anchor.Annotations[delegationLastConfirmedAnnotation] != recent {
+		t.Fatalf("kept an outdated record: %v", anchor.Annotations)
+	}
 }

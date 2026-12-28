@@ -52,9 +52,9 @@ func certificateNamespace(namespace string, projects map[multicluster.ClusterNam
 }
 
 // CertificateNamespaces returns namespace followed by every namespace in
-// projects and domains, sorted and without duplicates.
-func CertificateNamespaces(namespace string, projects map[multicluster.ClusterName]string, domains []DomainNamespace) []string {
-	mapped := make([]string, 0, len(projects)+len(domains))
+// projects, domains and retired, sorted and without duplicates.
+func CertificateNamespaces(namespace string, projects map[multicluster.ClusterName]string, domains []DomainNamespace, retired []string) []string {
+	mapped := make([]string, 0, len(projects)+len(domains)+len(retired))
 	for _, ns := range projects {
 		if ns != namespace {
 			mapped = append(mapped, ns)
@@ -63,6 +63,11 @@ func CertificateNamespaces(namespace string, projects map[multicluster.ClusterNa
 	for _, d := range domains {
 		if d.Namespace != namespace {
 			mapped = append(mapped, d.Namespace)
+		}
+	}
+	for _, ns := range retired {
+		if ns != namespace {
+			mapped = append(mapped, ns)
 		}
 	}
 	slices.Sort(mapped)

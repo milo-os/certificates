@@ -100,6 +100,9 @@ func (r *TLSCertificateReconciler) ensureAnchor(
 	switch {
 	case apierrors.IsNotFound(err):
 		anchor.Labels = serviceLabels(clusterName, tc)
+		if _, err := r.adoptDelegationHistory(ctx, tc, anchor); err != nil {
+			return nil, err
+		}
 		if err := c.Create(ctx, anchor); err != nil {
 			return nil, fmt.Errorf("creating anchor %s: %w", certName, err)
 		}
@@ -107,6 +110,16 @@ func (r *TLSCertificateReconciler) ensureAnchor(
 		return nil, fmt.Errorf("getting anchor %s: %w", certName, err)
 	case anchor.Labels[UpstreamUIDLabel] != string(tc.UID):
 		return nil, fmt.Errorf("anchor %s belongs to another TLSCertificate", certName)
+	default:
+		adopted, err := r.adoptDelegationHistory(ctx, tc, anchor)
+		if err != nil {
+			return nil, err
+		}
+		if adopted {
+			if err := c.Update(ctx, anchor); err != nil {
+				return nil, fmt.Errorf("updating anchor %s: %w", certName, err)
+			}
+		}
 	}
 	return anchor, nil
 }

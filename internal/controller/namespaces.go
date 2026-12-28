@@ -4,9 +4,39 @@ package controller
 
 import (
 	"slices"
+	"strings"
 
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
+
+	certificatesv1alpha1 "go.miloapis.com/certificates/api/v1alpha1"
 )
+
+// DomainNamespace keeps one project's TLSCertificates for names beneath
+// Suffix in Namespace. It never applies to another project: a hostname alone
+// does not show who asked for the certificate.
+type DomainNamespace struct {
+	Project   multicluster.ClusterName
+	Suffix    string
+	Namespace string
+}
+
+// matches reports whether every name is beneath the suffix, on a label
+// boundary. The suffix itself is not beneath it, and *.suffix is. One name
+// elsewhere is enough to fail, so a key that is also valid for another name
+// never reaches the readers of Namespace. The comparison is exact because
+// TLSCertificate names are lowercase without a trailing dot; any other
+// spelling is refused, and does not match here.
+func (d DomainNamespace) matches(clusterName multicluster.ClusterName, names []certificatesv1alpha1.DNSName) bool {
+	if d.Suffix == "" || clusterName != d.Project || len(names) == 0 {
+		return false
+	}
+	for _, name := range names {
+		if !strings.HasSuffix(string(name), "."+d.Suffix) {
+			return false
+		}
+	}
+	return true
+}
 
 // certificateNamespace returns the namespace that holds the service-side
 // resources of the project's TLSCertificates: the cert-manager Certificate and
@@ -22,12 +52,17 @@ func certificateNamespace(namespace string, projects map[multicluster.ClusterNam
 }
 
 // CertificateNamespaces returns namespace followed by every namespace in
-// projects, sorted and without duplicates.
-func CertificateNamespaces(namespace string, projects map[multicluster.ClusterName]string) []string {
-	mapped := make([]string, 0, len(projects))
+// projects and domains, sorted and without duplicates.
+func CertificateNamespaces(namespace string, projects map[multicluster.ClusterName]string, domains []DomainNamespace) []string {
+	mapped := make([]string, 0, len(projects)+len(domains))
 	for _, ns := range projects {
 		if ns != namespace {
 			mapped = append(mapped, ns)
+		}
+	}
+	for _, d := range domains {
+		if d.Namespace != namespace {
+			mapped = append(mapped, d.Namespace)
 		}
 	}
 	slices.Sort(mapped)

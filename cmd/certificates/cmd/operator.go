@@ -72,6 +72,7 @@ type issuanceFlags struct {
 	legacyWriterUIDs          []string
 	certificateNamespace      string
 	projectNamespaces         []string
+	domainNamespaces          []string
 	http01ClusterIssuer       string
 	dns01ClusterIssuer        string
 	dns01DelegationZone       string
@@ -120,6 +121,46 @@ func (f issuanceFlags) projects() (map[multicluster.ClusterName]string, error) {
 	return projects, nil
 }
 
+// domains parses --domain-certificate-namespace. Each value is
+// <project>/<suffix>=<namespace>, naming a namespace nothing else uses. One
+// project's suffixes may not overlap, so at most one applies to a certificate.
+func (f issuanceFlags) domains() ([]controller.DomainNamespace, error) {
+	projects, err := f.projects()
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	for _, namespace := range projects {
+		used[namespace] = true
+	}
+	var domains []controller.DomainNamespace
+	for _, value := range f.domainNamespaces {
+		match, namespace, ok := strings.Cut(value, "=")
+		slash := strings.LastIndex(match, "/")
+		if !ok || slash <= 0 {
+			return nil, fmt.Errorf("--domain-certificate-namespace %q: want <project>/<suffix>=<namespace>", value)
+		}
+		project, suffix := multicluster.ClusterName(match[:slash]), match[slash+1:]
+		if len(kvalidation.IsDNS1123Subdomain(suffix)) > 0 || !strings.Contains(suffix, ".") {
+			return nil, fmt.Errorf("--domain-certificate-namespace %q: suffix must be a lowercase DNS domain with at least two labels, without a wildcard or a leading or trailing dot", value)
+		}
+		if errs := kvalidation.IsDNS1123Label(namespace); len(errs) > 0 {
+			return nil, fmt.Errorf("--domain-certificate-namespace %q: namespace: %s", value, strings.Join(errs, "; "))
+		}
+		if namespace == f.certificateNamespace || used[namespace] {
+			return nil, fmt.Errorf("--domain-certificate-namespace %q: namespace already holds other certificates", value)
+		}
+		for _, other := range domains {
+			if other.Project == project && (strings.HasSuffix("."+suffix, "."+other.Suffix) || strings.HasSuffix("."+other.Suffix, "."+suffix)) {
+				return nil, fmt.Errorf("--domain-certificate-namespace %q: suffix overlaps %q of the same project", value, other.Suffix)
+			}
+		}
+		domains = append(domains, controller.DomainNamespace{Project: project, Suffix: suffix, Namespace: namespace})
+		used[namespace] = true
+	}
+	return domains, nil
+}
+
 func (f issuanceFlags) validate() error {
 	managed := f.managedIssuance
 	writers, err := f.writers()
@@ -143,7 +184,7 @@ func (f issuanceFlags) validate() error {
 	if f.certificateNamespace == "" {
 		return errors.New("--certificate-namespace is required")
 	}
-	if _, err := f.projects(); err != nil {
+	if _, err := f.domains(); err != nil {
 		return err
 	}
 	if (f.dns01ClusterIssuer == "") != (f.dns01DelegationZone == "") {
@@ -254,7 +295,11 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			namespaces := controller.CertificateNamespaces(issuance.certificateNamespace, projectNamespaces)
+			domainNamespaces, err := issuance.domains()
+			if err != nil {
+				return err
+			}
+			namespaces := controller.CertificateNamespaces(issuance.certificateNamespace, projectNamespaces, domainNamespaces)
 
 			certManager, err := newCertManagerCluster(ctx, serverConfig.CertManagerKubeconfigPath, namespaces)
 			if err != nil {
@@ -301,6 +346,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				ManagedIssuance:         managedIssuance,
 				CertificateNamespace:    issuance.certificateNamespace,
 				ProjectNamespaces:       projectNamespaces,
+				DomainNamespaces:        domainNamespaces,
 				HTTP01ClusterIssuer:     issuance.http01ClusterIssuer,
 				DNS01ClusterIssuer:      issuance.dns01ClusterIssuer,
 				DNS01DelegationZone:     issuance.dns01DelegationZone,
@@ -318,6 +364,7 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				Projects:             projects,
 				CertificateNamespace: issuance.certificateNamespace,
 				ProjectNamespaces:    projectNamespaces,
+				DomainNamespaces:     domainNamespaces,
 				CertManager:          certManager,
 			}); err != nil {
 				return fmt.Errorf("adding orphan sweeper: %w", err)
@@ -365,9 +412,11 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 	cmd.Flags().StringVar(&leaderElectionNamespace, "leader-elect-namespace", "", "The namespace to use for leader election.")
 	cmd.Flags().StringVar(&serverConfigFile, "server-config", "", "Path to the server config file.")
 	cmd.Flags().StringVar(&issuance.certificateNamespace, "certificate-namespace", "certificates-system",
-		"Namespace that holds the cert-manager Certificates and issued Secrets backing every TLSCertificate on the cert-manager cluster, and delegation anchors on the local cluster, except for projects given their own namespace with --project-certificate-namespace.")
+		"Namespace that holds the cert-manager Certificates and issued Secrets backing every TLSCertificate on the cert-manager cluster, and delegation anchors on the local cluster, except for those given another namespace with --project-certificate-namespace or --domain-certificate-namespace.")
 	cmd.Flags().StringArrayVar(&issuance.projectNamespaces, "project-certificate-namespace", nil,
 		"<project>=<namespace>: keep that project's cert-manager Certificates and issued Secrets on the cert-manager cluster, and their anchors on the local cluster, in a namespace of its own, so access to the project's keys does not reach any other project's. Repeat for each project. Delegation anchors stay in --certificate-namespace. The namespace must exist on both clusters. Set it before the project issues certificates: resources already stored elsewhere are not moved, and its TLSCertificates are issued again.")
+	cmd.Flags().StringArrayVar(&issuance.domainNamespaces, "domain-certificate-namespace", nil,
+		"<project>/<suffix>=<namespace>: keep that project's certificates in a namespace of their own when every name is beneath the suffix, ahead of --project-certificate-namespace. Certificates with any other name, and other projects' certificates, are not affected. Repeat for each suffix. The namespace must exist on both clusters. Matching certificates already stored elsewhere are issued again there; the stored ones stay in place, and are reported until then.")
 	cmd.Flags().StringVar(&issuance.http01ClusterIssuer, "http01-cluster-issuer", "",
 		"cert-manager ClusterIssuer used for HTTP01 issuance. HTTP01 TLSCertificates are not accepted when empty.")
 	cmd.Flags().StringVar(&issuance.dns01ClusterIssuer, "dns01-cluster-issuer", "",

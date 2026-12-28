@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 
 	"go.miloapis.com/certificates/internal/config"
+	"go.miloapis.com/certificates/internal/controller"
 	"go.miloapis.com/certificates/internal/managedissuance"
 )
 
@@ -192,6 +193,62 @@ func TestProjectCertificateNamespaces(t *testing.T) {
 				t.Fatalf("validate disagrees with projects for %v", tt.values)
 			}
 			if !tt.wantErr && !maps.Equal(got, tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDomainCertificateNamespaces(t *testing.T) {
+	tests := []struct {
+		name     string
+		projects []string
+		values   []string
+		want     []controller.DomainNamespace
+		wantErr  bool
+	}{
+		{name: "none"},
+		{name: "one suffix in two projects", values: []string{"project-a/edge.example.com=certs-a", "project-b/edge.example.com=certs-b"},
+			want: []controller.DomainNamespace{
+				{Project: "project-a", Suffix: "edge.example.com", Namespace: "certs-a"},
+				{Project: "project-b", Suffix: "edge.example.com", Namespace: "certs-b"},
+			}},
+		{name: "alongside the project's own namespace", projects: []string{"project-a=certs-a"}, values: []string{"project-a/edge.example.com=certs-edge"},
+			want: []controller.DomainNamespace{{Project: "project-a", Suffix: "edge.example.com", Namespace: "certs-edge"}}},
+		{name: "suffixes that only look alike", values: []string{"project-a/edge.example.com=certs-a", "project-a/myedge.example.com=certs-b"},
+			want: []controller.DomainNamespace{
+				{Project: "project-a", Suffix: "edge.example.com", Namespace: "certs-a"},
+				{Project: "project-a", Suffix: "myedge.example.com", Namespace: "certs-b"},
+			}},
+		{name: "empty value", values: []string{""}, wantErr: true},
+		{name: "missing namespace", values: []string{"project-a/edge.example.com"}, wantErr: true},
+		{name: "missing project", values: []string{"edge.example.com=certs-a"}, wantErr: true},
+		{name: "empty project", values: []string{"/edge.example.com=certs-a"}, wantErr: true},
+		{name: "empty suffix", values: []string{"project-a/=certs-a"}, wantErr: true},
+		{name: "single-label suffix", values: []string{"project-a/com=certs-a"}, wantErr: true},
+		{name: "upper-case suffix", values: []string{"project-a/Edge.example.com=certs-a"}, wantErr: true},
+		{name: "suffix with a trailing dot", values: []string{"project-a/edge.example.com.=certs-a"}, wantErr: true},
+		{name: "suffix with a leading dot", values: []string{"project-a/.edge.example.com=certs-a"}, wantErr: true},
+		{name: "wildcard suffix", values: []string{"project-a/*.edge.example.com=certs-a"}, wantErr: true},
+		{name: "invalid namespace", values: []string{"project-a/edge.example.com=Certs_A"}, wantErr: true},
+		{name: "shared namespace", values: []string{"project-a/edge.example.com=certificates-system"}, wantErr: true},
+		{name: "namespace of a project", projects: []string{"project-a=certs-a"}, values: []string{"project-a/edge.example.com=certs-a"}, wantErr: true},
+		{name: "namespace given twice", values: []string{"project-a/edge.example.com=certs-a", "project-b/edge.example.com=certs-a"}, wantErr: true},
+		{name: "suffix listed twice", values: []string{"project-a/edge.example.com=certs-a", "project-a/edge.example.com=certs-b"}, wantErr: true},
+		{name: "narrower suffix second", values: []string{"project-a/edge.example.com=certs-a", "project-a/eu.edge.example.com=certs-b"}, wantErr: true},
+		{name: "narrower suffix first", values: []string{"project-a/eu.edge.example.com=certs-a", "project-a/edge.example.com=certs-b"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := issuanceFlags{certificateNamespace: "certificates-system", projectNamespaces: tt.projects, domainNamespaces: tt.values}
+			got, err := f.domains()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got err %v, wantErr %v", err, tt.wantErr)
+			}
+			if (f.validate() != nil) != tt.wantErr {
+				t.Fatalf("validate disagrees with domains for %v", tt.values)
+			}
+			if !tt.wantErr && !slices.Equal(got, tt.want) {
 				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})

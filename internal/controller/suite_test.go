@@ -51,6 +51,9 @@ const (
 	// projectD keeps its service-side resources in projectNamespaceD.
 	projectD          = "project-d"
 	projectNamespaceD = "certificates-project-d"
+	// projectD's names beneath domainSuffixD go to domainNamespaceD instead.
+	domainSuffixD    = "edge.example.com"
+	domainNamespaceD = "certificates-domain-d"
 )
 
 var (
@@ -166,6 +169,7 @@ var _ = BeforeSuite(func() {
 
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: serviceNamespace}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: projectNamespaceD}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: domainNamespaceD}})).To(Succeed())
 
 	testEnvB = &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "base", "crd", "bases")},
@@ -192,7 +196,7 @@ var _ = BeforeSuite(func() {
 		Expect(provider.Add(ctx, multicluster.ClusterName(name), cl)).To(Succeed())
 	}
 
-	ns := map[string]cache.Config{serviceNamespace: {}, projectNamespaceD: {}}
+	ns := map[string]cache.Config{serviceNamespace: {}, projectNamespaceD: {}, domainNamespaceD: {}}
 	mcMgr, err = mcmanager.New(cfg, provider, ctrl.Options{
 		Scheme:  scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
@@ -209,6 +213,7 @@ var _ = BeforeSuite(func() {
 	Expect((&TLSCertificateReconciler{
 		CertificateNamespace:      serviceNamespace,
 		ProjectNamespaces:         map[multicluster.ClusterName]string{projectD: projectNamespaceD},
+		DomainNamespaces:          []DomainNamespace{{Project: projectD, Suffix: domainSuffixD, Namespace: domainNamespaceD}},
 		HTTP01ClusterIssuer:       http01Issuer,
 		DNS01ClusterIssuer:        dns01Issuer,
 		DNS01DelegationZone:       delegationZone,

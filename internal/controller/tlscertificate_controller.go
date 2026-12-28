@@ -76,8 +76,9 @@ var knownConditions = []string{
 // engaged project control plane. Each TLSCertificate is backed by a
 // cert-manager Certificate on the cert-manager cluster, which is CertManager
 // when set and the local cluster otherwise, in the project's namespace from
-// ProjectNamespaces or else in CertificateNamespace. The issued key pair stays
-// on the cert-manager cluster and is never written to a project.
+// ProjectNamespaces or else in CertificateNamespace, unless DomainNamespaces
+// places it elsewhere. The issued key pair stays on the cert-manager cluster
+// and is never written to a project.
 type TLSCertificateReconciler struct {
 	ManagedIssuance      *managedissuance.Authorizer
 	CertificateNamespace string
@@ -86,7 +87,10 @@ type TLSCertificateReconciler struct {
 	// CertificateNamespace. Set a project's entry before it issues
 	// certificates: resources already stored in another namespace are not
 	// moved.
-	ProjectNamespaces    map[multicluster.ClusterName]string
+	ProjectNamespaces map[multicluster.ClusterName]string
+	// DomainNamespaces gives one project's new certificates beneath a suffix
+	// their own namespace. See place.
+	DomainNamespaces     []DomainNamespace
 	HTTP01ClusterIssuer  string
 	DNS01ClusterIssuer   string
 	DNS01DelegationZone  string
@@ -179,7 +183,11 @@ func (r *TLSCertificateReconciler) computeStatus(
 	certName string,
 ) (ctrl.Result, error) {
 	cmClient := r.certManagerCluster().GetClient()
-	namespace := r.namespaceFor(clusterName)
+	home, err := r.place(ctx, clusterName, tc, certName)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	namespace := home.namespace
 
 	mode := validation.ResolveIssuance(tc.Spec)
 	var conditions []metav1.Condition
@@ -213,6 +221,10 @@ func (r *TLSCertificateReconciler) computeStatus(
 
 	anchor, err := r.ensureAnchor(ctx, clusterName, tc, namespace, certName)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if err := r.startMove(ctx, tc, home, anchor, certName); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -321,6 +333,9 @@ func (r *TLSCertificateReconciler) computeStatus(
 		return ctrl.Result{}, err
 	}
 	if notAfter != nil {
+		if err := r.finishMove(ctx, home, certName); err != nil {
+			return ctrl.Result{}, err
+		}
 		if until := time.Until(notAfter.Time); until > 0 && until < result.RequeueAfter {
 			result.RequeueAfter = until
 		}
@@ -681,8 +696,10 @@ func (r *TLSCertificateReconciler) finalize(ctx context.Context, cl cluster.Clus
 	if !controllerutil.ContainsFinalizer(tc, tlsCertificateFinalizer) {
 		return nil
 	}
-	if err := deleteServiceResources(ctx, r.certManagerCluster().GetClient(), r.mgr.GetLocalManager().GetClient(), r.namespaceFor(clusterName), certName); err != nil {
-		return err
+	for _, namespace := range r.candidates(clusterName) {
+		if err := deleteServiceResources(ctx, r.certManagerCluster().GetClient(), r.mgr.GetLocalManager().GetClient(), namespace, certName); err != nil {
+			return err
+		}
 	}
 	delegationUnconfirmedSeconds.DeleteLabelValues(string(clusterName), tc.Namespace, tc.Name)
 

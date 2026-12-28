@@ -147,11 +147,16 @@ func TestManagedAuthorizationReconcileRetryAndSuspension(t *testing.T) {
 
 func managedIssuedSecret(t *testing.T, name, namespace string, request *certificates.TLSCertificate) *corev1.Secret {
 	t.Helper()
+	return managedIssuedSecretAt(t, name, namespace, request, time.Now().Add(-time.Hour))
+}
+
+func managedIssuedSecretAt(t *testing.T, name, namespace string, request *certificates.TLSCertificate, notBefore time.Time) *corev1.Secret {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{string(request.Spec.DNSNames[0])}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{string(request.Spec.DNSNames[0])}, NotBefore: notBefore, NotAfter: time.Now().Add(24 * time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)

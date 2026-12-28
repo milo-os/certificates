@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,6 +77,29 @@ func TestNewCertManagerClusterWiring(t *testing.T) {
 	certManager, err := newCertManagerCluster(ctx, path, []string{namespace})
 	if err != nil || certManager == nil {
 		t.Fatalf("expected a cert-manager cluster, got %v (err %v)", certManager, err)
+	}
+
+	localClient, err := client.New(localCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requireAnchorAccess(ctx, localClient, projectNamespace); err == nil {
+		t.Fatal("expected startup to fail while a mapped namespace is missing on the local cluster")
+	}
+	if err := localClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: projectNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireAnchorAccess(ctx, localClient, projectNamespace); err != nil {
+		t.Fatal(err)
+	}
+	var configMaps corev1.ConfigMapList
+	if err := localClient.List(ctx, &configMaps, client.InNamespace(projectNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	for _, cm := range configMaps.Items {
+		if strings.HasPrefix(cm.Name, "certificates-startup-check-") {
+			t.Fatalf("the startup check left %s behind", cm.Name)
+		}
 	}
 
 	local, err := cluster.New(localCfg, func(o *cluster.Options) { o.Scheme = scheme })

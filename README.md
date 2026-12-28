@@ -108,7 +108,8 @@ control planes through Milo's multicluster-runtime provider and watches
 - an anchor ConfigMap recording delegation checks, a cert-manager
   `Certificate`, and the service's own copy of the issued key pair, all named
   `tc-<sha256(uid)[:32]>` in the project's certificate namespace (see
-  [Project certificate namespaces](#project-certificate-namespaces)) and
+  [Project certificate namespaces](#project-certificate-namespaces) and
+  [Domain certificate namespaces](#domain-certificate-namespaces)) and
   labelled with the TLSCertificate's UID. cert-manager writes to `<name>-issuing`; the service
   copies each valid issuance into `<name>`, which nothing else owns. The
   Certificate and anchor also carry the upstream cluster, namespace and name;
@@ -161,6 +162,78 @@ discovery names its control plane.
   key pairs, stay until removed by hand. Remove them, or whoever can read the
   old namespace can still read those keys.
 
+## Domain certificate namespaces
+
+A project that holds certificates for several purposes can keep those of one
+domain apart. `--domain-certificate-namespace=<project>/<suffix>=<namespace>`
+gives the project's new certificates beneath a suffix a namespace of their own,
+so a component that serves only that domain needs Secret read access there
+alone. For example:
+
+```
+--domain-certificate-namespace=edge-services/edge.example.com=edge-certificates
+```
+
+Repeat the flag for each suffix. The namespace must exist on both clusters and
+needs the same permissions as a project namespace.
+
+What the flag covers:
+
+- Every name of the certificate must be beneath the suffix, on a label
+  boundary: `a.edge.example.com` and `*.edge.example.com` are,
+  `a.myedge.example.com` and `edge.example.com` are not. One other name keeps
+  the certificate out, because its key is valid for that name too.
+- Only the named project's certificates. Another project's certificate for a
+  name beneath the suffix is not refused by this flag, and is stored where it
+  would be without it.
+- Names are lowercase without a trailing dot. The API refuses any other
+  spelling.
+
+For new certificates the flag goes ahead of `--project-certificate-namespace`.
+
+**A certificate keeps its namespace.** The service chooses one only for a
+certificate that has none yet. Setting or changing this flag moves, reissues and
+deletes nothing. When the service cannot tell whether a certificate has a
+namespace, because a read fails or it finds the certificate in several domain
+namespaces, it creates nothing and tries again.
+
+**The operator refuses to start** when a value is malformed, the suffix is not a
+lowercase domain with at least two labels, two suffixes of one project overlap,
+or the namespace is `--certificate-namespace` or is given to anything else. It
+also refuses when the namespace is missing on either cluster, or still holds a
+certificate that the value does not cover. So empty a namespace before you
+narrow its suffix or give it to another project.
+
+### Moving one certificate
+
+An operator moves a certificate by marking its anchor on the service cluster,
+the ConfigMap named after the certificate (`tc-...`):
+
+```
+kubectl annotate configmap -n certificates-system tc-<id> \
+  certificates.miloapis.com/move-to=edge-certificates
+```
+
+The value is the domain namespace that covers the certificate, or, to move it
+back, the project's namespace or the shared one. Any other value is ignored. An
+annotation on the `TLSCertificate` has no effect, so a requester cannot move
+anything.
+
+1. Point consumers at the new namespace first. A consumer has to keep serving
+   the certificate it already loaded while the Secret is not there yet.
+2. Mark one certificate. The service follows the marker at its next check,
+   within 15 minutes for DNS01 and an hour for HTTP01.
+3. The service requests the certificate again in the new namespace and stops
+   renewing the old one. `Ready` is `False` until the new one is stored. If it
+   cannot be issued, the old key pair stays and the service keeps trying.
+4. Once the new one is stored, everything in the old namespace is removed.
+
+To turn back at any time, mark the anchor in the new namespace with the old one.
+
+Before you remove the flag, move or delete every certificate in its namespace.
+The service does not look in a namespace that no flag names, so certificates
+left there would keep renewing.
+
 ## Platform consumer contract
 
 This is an internal contract for platform components that serve the
@@ -170,7 +243,9 @@ certificate namespace on the cert-manager cluster (`certManagerKubeconfigPath`,
 or the service cluster when unset) finds the key pair at:
 
 - namespace: the project's namespace from `--project-certificate-namespace`,
-  or else `--certificate-namespace` (`certificates-system` by default);
+  or else `--certificate-namespace` (`certificates-system` by default), unless
+  the certificate is in a
+  [domain certificate namespace](#domain-certificate-namespaces);
 - name: `StoredSecretName(uid)` from `go.miloapis.com/certificates/api/v1alpha1`,
   which is `tc-` followed by the first 32 hex characters of the SHA-256 of the
   `TLSCertificate`'s UID.
@@ -246,7 +321,8 @@ do not deploy a second competing reconciler merely to isolate managed Secrets.
 Instead, give the managed Project its own namespace with
 `--project-certificate-namespace=<project>=<namespace>` and grant any
 namespace-wide Secret `get` only there, so it never reaches other tenants'
-Secrets.
+Secrets. When that Project also holds other certificates, use
+`--domain-certificate-namespace` with the managed suffix instead.
 
 ## Flags
 
@@ -254,6 +330,7 @@ Secrets.
 |------|---------|---------|
 | `--certificate-namespace` | `certificates-system` | Namespace holding the service-side Certificates and issued Secrets on the cert-manager cluster, and delegation tokens on the local cluster |
 | `--project-certificate-namespace` | none | `<project>=<namespace>`, repeatable. Keeps that project's Certificates, issued Secrets and anchors in a namespace of its own. See [Project certificate namespaces](#project-certificate-namespaces) |
+| `--domain-certificate-namespace` | none | `<project>/<suffix>=<namespace>`, repeatable. Keeps that project's new certificates for names beneath the suffix in a namespace of their own. See [Domain certificate namespaces](#domain-certificate-namespaces) |
 | `--http01-cluster-issuer` | empty | cert-manager ClusterIssuer for HTTP01. HTTP01 requests are not accepted when empty |
 | `--dns01-cluster-issuer` | empty | cert-manager ClusterIssuer for DNS01. It must follow CNAMEs (`cnameStrategy: Follow`) and be able to write only to the delegation zone |
 | `--dns01-delegation-zone` | empty | Zone the DNS01 issuer writes challenge records into. Required with `--dns01-cluster-issuer` |

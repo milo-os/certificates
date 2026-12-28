@@ -36,6 +36,8 @@ type clientOnlyManager struct {
 
 func (m clientOnlyManager) GetClient() client.Client { return m.client }
 
+func (m clientOnlyManager) GetAPIReader() client.Reader { return m.client }
+
 func TestSweepContinuesPastFailedDelete(t *testing.T) {
 	const namespace = "certs"
 	scheme := runtime.NewScheme()

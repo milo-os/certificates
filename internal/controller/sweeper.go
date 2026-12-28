@@ -52,9 +52,11 @@ type OrphanSweeper struct {
 	// ProjectNamespaces lists the namespaces of projects that keep their
 	// resources apart, as on TLSCertificateReconciler. Each one is swept too.
 	ProjectNamespaces map[multicluster.ClusterName]string
-	CertManager       cluster.Cluster
-	Interval          time.Duration
-	GracePeriod       time.Duration
+	// DomainNamespaces are swept too.
+	DomainNamespaces []DomainNamespace
+	CertManager      cluster.Cluster
+	Interval         time.Duration
+	GracePeriod      time.Duration
 
 	// missingSince records when each resource, keyed by namespace/name, was
 	// first found orphaned.
@@ -83,7 +85,7 @@ func (s *OrphanSweeper) Start(ctx context.Context) error {
 	}
 }
 
-// Sweep runs one pass over the service namespace and every project namespace.
+// Sweep runs one pass over the service namespace and every project and domain namespace.
 func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	if s.missingSince == nil {
 		s.missingSince = map[string]time.Time{}
@@ -104,7 +106,7 @@ func (s *OrphanSweeper) Sweep(ctx context.Context) error {
 	// are still swept, but pruning is skipped so the grace period of what it
 	// holds is not reset.
 	complete := true
-	for _, namespace := range CertificateNamespaces(s.CertificateNamespace, s.ProjectNamespaces) {
+	for _, namespace := range CertificateNamespaces(s.CertificateNamespace, s.ProjectNamespaces, s.DomainNamespaces) {
 		if err := s.sweepCertificates(ctx, namespace, seen, &errs, now(), grace); err != nil {
 			errs = append(errs, fmt.Errorf("listing namespace %s: %w", namespace, err))
 			complete = false

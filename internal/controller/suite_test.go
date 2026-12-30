@@ -75,6 +75,7 @@ var (
 
 	testEnvC         *envtest.Environment
 	testEnvCM        *envtest.Environment
+	cfgCM            *rest.Config
 	k8sClientC       client.Client
 	certManagerCl    client.Client
 	certManagerMgr   mcmanager.Manager
@@ -221,6 +222,11 @@ var _ = BeforeSuite(func() {
 		SuspendAfterFailures:      3,
 		SuspendAfter:              2 * time.Second,
 	}).SetupWithManager(mcMgr)).To(Succeed())
+	Expect((&CertificateReaderReconciler{
+		Readers:  suiteReaders,
+		Interval: time.Second,
+		Retry:    200 * time.Millisecond,
+	}).SetupWithManager(mcMgr)).To(Succeed())
 
 	go func() {
 		defer GinkgoRecover()
@@ -298,7 +304,7 @@ func startSeparateCertManager() {
 		CRDDirectoryPaths:     []string{filepath.Join("testdata", "crds")},
 		ErrorIfCRDPathMissing: true,
 	}
-	cfgCM, err := testEnvCM.Start()
+	cfgCM, err = testEnvCM.Start()
 	Expect(err).NotTo(HaveOccurred())
 	certManagerCl, err = client.New(cfgCM, client.Options{Scheme: scheme})
 	Expect(err).NotTo(HaveOccurred())
@@ -340,6 +346,13 @@ func startSeparateCertManager() {
 		SuspendAfter:              2 * time.Second,
 		CertManager:               certManagerSetup,
 		skipNameValidation:        true,
+	}).SetupWithManager(certManagerMgr)).To(Succeed())
+	Expect((&CertificateReaderReconciler{
+		Readers:            []CertificateReader{separateReader},
+		CertManager:        certManagerSetup,
+		Interval:           time.Second,
+		Retry:              200 * time.Millisecond,
+		skipNameValidation: true,
 	}).SetupWithManager(certManagerMgr)).To(Succeed())
 
 	go func() {

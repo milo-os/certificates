@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -72,6 +73,7 @@ type issuanceFlags struct {
 	legacyWriterUIDs          []string
 	certificateNamespace      string
 	projectNamespaces         []string
+	domainReaders             []string
 	http01ClusterIssuer       string
 	dns01ClusterIssuer        string
 	dns01DelegationZone       string
@@ -120,6 +122,38 @@ func (f issuanceFlags) projects() (map[multicluster.ClusterName]string, error) {
 	return projects, nil
 }
 
+func (f issuanceFlags) readers() ([]controller.CertificateReader, error) {
+	projects, err := f.projects()
+	if err != nil {
+		return nil, err
+	}
+	var readers []controller.CertificateReader
+	for _, value := range f.domainReaders {
+		scope, role, _ := strings.Cut(value, "=")
+		project, suffix, _ := strings.Cut(scope, "/")
+		if project == "" || suffix == "" || role == "" {
+			return nil, fmt.Errorf("--domain-certificate-reader %q: want <project>/<suffix>=<role>", value)
+		}
+		if errs := kvalidation.IsDNS1123Subdomain(suffix); len(errs) > 0 || !strings.Contains(suffix, ".") {
+			return nil, fmt.Errorf("--domain-certificate-reader %q: suffix must be a lowercase DNS domain with at least two labels", value)
+		}
+		if errs := content.IsPathSegmentName(role); len(errs) > 0 {
+			return nil, fmt.Errorf("--domain-certificate-reader %q: role: %s", value, strings.Join(errs, "; "))
+		}
+		reader := controller.CertificateReader{Project: multicluster.ClusterName(project), Suffix: suffix, Namespace: f.certificateNamespace, Role: role}
+		if namespace, ok := projects[reader.Project]; ok {
+			reader.Namespace = namespace
+		}
+		if slices.ContainsFunc(readers, func(other controller.CertificateReader) bool {
+			return other.Namespace == reader.Namespace && other.Role == reader.Role
+		}) {
+			return nil, fmt.Errorf("--domain-certificate-reader: role %q in namespace %q is given twice", reader.Role, reader.Namespace)
+		}
+		readers = append(readers, reader)
+	}
+	return readers, nil
+}
+
 func (f issuanceFlags) validate() error {
 	managed := f.managedIssuance
 	writers, err := f.writers()
@@ -143,7 +177,7 @@ func (f issuanceFlags) validate() error {
 	if f.certificateNamespace == "" {
 		return errors.New("--certificate-namespace is required")
 	}
-	if _, err := f.projects(); err != nil {
+	if _, err := f.readers(); err != nil {
 		return err
 	}
 	if (f.dns01ClusterIssuer == "") != (f.dns01DelegationZone == "") {
@@ -313,6 +347,19 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 				return fmt.Errorf("creating TLSCertificate controller: %w", err)
 			}
 
+			readers, err := issuance.readers()
+			if err != nil {
+				return err
+			}
+			if len(readers) > 0 {
+				if err := (&controller.CertificateReaderReconciler{
+					Readers:     readers,
+					CertManager: certManager,
+				}).SetupWithManager(mgr); err != nil {
+					return fmt.Errorf("creating certificate reader controller: %w", err)
+				}
+			}
+
 			if err := mgr.GetLocalManager().Add(&controller.OrphanSweeper{
 				Manager:              mgr,
 				Projects:             projects,
@@ -368,6 +415,8 @@ func newOperatorCommand(info BuildInfo) *cobra.Command {
 		"Namespace that holds the cert-manager Certificates and issued Secrets backing every TLSCertificate on the cert-manager cluster, and delegation anchors on the local cluster, except for projects given their own namespace with --project-certificate-namespace.")
 	cmd.Flags().StringArrayVar(&issuance.projectNamespaces, "project-certificate-namespace", nil,
 		"<project>=<namespace>: keep that project's cert-manager Certificates and issued Secrets on the cert-manager cluster, and their anchors on the local cluster, in a namespace of its own, so access to the project's keys does not reach any other project's. Repeat for each project. Delegation anchors stay in --certificate-namespace. The namespace must exist on both clusters. Set it before the project issues certificates: resources already stored elsewhere are not moved, and its TLSCertificates are issued again.")
+	cmd.Flags().StringArrayVar(&issuance.domainReaders, "domain-certificate-reader", nil,
+		"<project>/<suffix>=<role>: keep the rules of that Role listing exactly the stored Secrets of that project's certificates whose every name is beneath the suffix, so whoever the operator binds to it can get those keys and no others. The Role must exist in the project's certificate namespace on the cert-manager cluster. The service never creates or binds it. Repeat for each Role.")
 	cmd.Flags().StringVar(&issuance.http01ClusterIssuer, "http01-cluster-issuer", "",
 		"cert-manager ClusterIssuer used for HTTP01 issuance. HTTP01 TLSCertificates are not accepted when empty.")
 	cmd.Flags().StringVar(&issuance.dns01ClusterIssuer, "dns01-cluster-issuer", "",

@@ -138,8 +138,10 @@ disconnected is never swept.
 
 By default every project's Certificates, key pairs and anchors share
 `--certificate-namespace`, so a component that can read one stored key pair can
-read them all: the names derive from UIDs, which are not secret, and RBAC
-cannot narrow a grant to names it does not know in advance.
+read them all: the names derive from UIDs, which are not secret, and a fixed
+RBAC grant cannot list names that do not exist yet.
+[Domain certificate readers](#domain-certificate-readers) keep such a list up
+to date without moving anything.
 
 `--project-certificate-namespace=<project>=<namespace>` gives one project a
 namespace of its own. A platform component that serves only that project's
@@ -160,6 +162,181 @@ discovery names its control plane.
   issued again in the new namespace, and the old resources, including their
   key pairs, stay until removed by hand. Remove them, or whoever can read the
   old namespace can still read those keys.
+
+## Domain certificate readers
+
+A component that serves one domain needs only the keys beneath it.
+`--domain-certificate-reader=<project>/<suffix>=<role>` makes the service keep
+the rules of one Role up to date, so that it allows `get` on exactly the stored
+Secrets of that project's certificates beneath that suffix. Repeat the flag for
+each Role. Certificates stay where they are.
+
+- A certificate matches when that project requested it and every one of its
+  names is beneath the suffix. `a.edge.example.com` and `*.edge.example.com` are
+  beneath `edge.example.com`. `edge.example.com` itself and
+  `a.notedge.example.com` are not. One other name keeps the certificate out.
+- The Role is in the namespace that holds the project's stored Secrets, on the
+  cert-manager cluster: the one from `--project-certificate-namespace`, or else
+  `--certificate-namespace`.
+- The service writes the Role's `rules` and one annotation,
+  `certificates.miloapis.com/orphaned-names`. It never creates the Role, and it
+  never reads or writes a RoleBinding: the operator decides who the reader is.
+- Without a matching certificate the Role grants no existing Secret. It has no
+  rules, or only the names of deleted certificates. A rule with an empty
+  `resourceNames` would allow every Secret, so the service never writes one.
+- The service refuses to write a Role that allows anything other than `get` on
+  named Secrets. It cannot tell whose Role it is: a Role that holds only that,
+  such as another reader's, is rewritten. Check the Role name in the flag.
+
+**Timing.** The service lists a name as soon as it sees the `TLSCertificate`,
+normally well before its key is stored. Issuance and status do not wait for the
+Role, so a reader must retry a `Forbidden` answer as it retries `NotFound`.
+
+**Deletion.** The service deletes the key first. Kubernetes answers `Forbidden`
+for a name the Role does not list, even when nothing has that name, so a reader
+that waits for `NotFound` would wait forever. The Role therefore keeps the names
+of the last 1000 deleted certificates in a second rule. When a key outlives its
+certificate, the service withdraws the name, keeps it in the annotation, and
+lists it again once the key is gone. The annotation also holds at most 1000
+names.
+
+**Failures.** When the project cannot be listed, the Role keeps the names it
+has. When the Role is missing, refused or cannot be written, it stays as it is.
+The service tries again every 10 seconds, and issuance and renewal are not
+affected. `certificates_reader_role_synced` is 0 for that Role until it works
+again. Alert when it stays 0. New certificates are then out of the reader's
+reach, and names are not withdrawn either, so the Role can grant more than it
+should. That includes a Role the service refuses because its rules are too wide.
+
+**Cost.** Every minute, and after each new or deleted certificate, the service
+reads the project's `TLSCertificates` from its API server rather than from its
+own cache. Once the Role or its annotation holds a name without a certificate,
+it also reads the names of the namespace's Secrets, without their contents, from
+the cert-manager cluster's API server. A broken watch therefore cannot leave the Role out of date while the
+metric says 1. The same pass corrects names that something else added or removed.
+
+**Size.** The API server accepted a Role with 38,000 names and refused one with
+45,000. Certificates that were requested but never issued count, and so do the
+1000 deleted ones. `certificates_reader_role_names` reports the number. Alert at
+30,000. Above the limit the Role keeps its old names and
+`certificates_reader_role_synced` turns 0.
+
+### Set up a reader
+
+1. On the cert-manager cluster, create the Role without rules, a RoleBinding for
+   the reader, and the service's right to update that one Role:
+
+   ```yaml
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: Role
+   metadata:
+     name: edge-certificate-reader
+     namespace: certificates-system
+     annotations:
+       kustomize.toolkit.fluxcd.io/ssa: IfNotPresent
+   rules: []
+   ---
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: RoleBinding
+   metadata:
+     name: edge-certificate-reader
+     namespace: certificates-system
+   roleRef:
+     apiGroup: rbac.authorization.k8s.io
+     kind: Role
+     name: edge-certificate-reader
+   subjects:
+     - kind: ServiceAccount
+       name: edge
+       namespace: edge-system
+   ---
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: Role
+   metadata:
+     name: certificates-reader-roles
+     namespace: certificates-system
+   rules:
+     - apiGroups: [rbac.authorization.k8s.io]
+       resources: [roles]
+       resourceNames: [edge-certificate-reader]
+       verbs: [get, update]
+   ---
+   apiVersion: rbac.authorization.k8s.io/v1
+   kind: RoleBinding
+   metadata:
+     name: certificates-reader-roles
+     namespace: certificates-system
+   roleRef:
+     apiGroup: rbac.authorization.k8s.io
+     kind: Role
+     name: certificates-reader-roles
+   subjects:
+     - kind: ServiceAccount
+       name: certificates-manager
+       namespace: certificates-system
+   ```
+
+   With a separate cert-manager cluster, the subject of
+   `certificates-reader-roles` is the identity in the kubeconfig at
+   `certManagerKubeconfigPath`, as that cluster sees it, not the ServiceAccount
+   on the local cluster.
+
+   All readers in one namespace share `certificates-reader-roles`. For a second
+   reader, add its Role to `resourceNames` and keep the first one.
+
+   The Flux annotation tells Flux to create the Role and then leave it alone. With
+   another tool, exclude the Role's `rules` from what it applies. If a tool does
+   reset them, the reader gets `Forbidden` for up to a minute each time, and the
+   names of deleted certificates are lost.
+2. Set `--domain-certificate-reader=<project>/edge.example.com=edge-certificate-reader`.
+3. Check that `certificates_reader_role_synced` is 1 and that the Role lists one
+   name for each matching certificate:
+
+   ```bash
+   kubectl -n certificates-system get role edge-certificate-reader -o yaml
+   ```
+
+4. Check that the new RoleBinding names the reader's identity exactly as the old
+   one does. While the old grant exists, an access check cannot tell the two
+   apart:
+
+   ```bash
+   kubectl -n certificates-system get rolebindings -o wide
+   ```
+
+5. Let the reader finish the removals it had started before step 2, because the
+   Role never listed those names. Then remove its old, wider grant.
+6. Check at once, with a name the Role lists:
+
+   ```bash
+   reader=system:serviceaccount:edge-system:edge
+   kubectl -n certificates-system auth can-i get secrets/<name> --as=$reader
+   kubectl -n certificates-system auth can-i get secrets --as=$reader
+   ```
+
+   The first must answer `yes` and the second `no`. If the first answers `no`,
+   put the old grant back.
+
+To go back, restore the wider grant first, then remove the flag. Without the
+flag the service no longer updates the Role and leaves it as it is, so delete
+the reader's Role and RoleBinding, or the reader keeps the access it had. Take
+the Role out of `resourceNames` in `certificates-reader-roles`, and delete that
+Role and its RoleBinding only with the last reader in the namespace.
+
+The flag follows a project's name, not its UID. When the project is deleted,
+remove the flag, the Role and the RoleBinding, or a later project with the same
+name gets the same reader. To serve another project or suffix, use a new Role
+instead of changing the flag's value for an existing one.
+
+### What the right to update a Role allows
+
+Kubernetes lets the service grant only what it holds itself, and
+`resourceNames` limits it to the Roles you name. The service can already read
+every key in the namespace. Someone who takes over its account could also give
+the bound readers any right the service has in that namespace. The service
+refuses to touch such a Role, so that grant stays, with
+`certificates_reader_role_synced` at 0, until the operator empties the Role's
+rules. They could not choose another reader, or create or bind a Role.
 
 ## Platform consumer contract
 
@@ -237,8 +414,9 @@ If any item fails, keep provisioning disabled.
 The caller publishes the exact challenge CNAME from `status.requiredDNSRecords`;
 the existing DNS01 issuer handles delegated TXT. No private key or issuance
 Secret is written into either Project. Runtime delivery remains a consumer
-responsibility. Prefer named-Secret `get` RBAC. If dynamic names require
-namespace-wide `get`, it grants access to every known Secret name in that
+responsibility. Prefer named-Secret `get` RBAC, which
+[domain certificate readers](#domain-certificate-readers) keep up to date. A
+namespace-wide `get` grants access to every known Secret name in that
 namespace; label filtering is not an authorization boundary. No `list` or
 `watch` permission is needed for polling. `--certificate-namespace` selects the
 entire operator's issuance/storage namespace, not a managed-only subnamespace;
@@ -254,6 +432,7 @@ Secrets.
 |------|---------|---------|
 | `--certificate-namespace` | `certificates-system` | Namespace holding the service-side Certificates and issued Secrets on the cert-manager cluster, and delegation tokens on the local cluster |
 | `--project-certificate-namespace` | none | `<project>=<namespace>`, repeatable. Keeps that project's Certificates, issued Secrets and anchors in a namespace of its own. See [Project certificate namespaces](#project-certificate-namespaces) |
+| `--domain-certificate-reader` | none | `<project>/<suffix>=<role>`, repeatable. Keeps that Role listing exactly the stored Secrets of that project's certificates beneath the suffix. See [Domain certificate readers](#domain-certificate-readers) |
 | `--http01-cluster-issuer` | empty | cert-manager ClusterIssuer for HTTP01. HTTP01 requests are not accepted when empty |
 | `--dns01-cluster-issuer` | empty | cert-manager ClusterIssuer for DNS01. It must follow CNAMEs (`cnameStrategy: Follow`) and be able to write only to the delegation zone |
 | `--dns01-delegation-zone` | empty | Zone the DNS01 issuer writes challenge records into. Required with `--dns01-cluster-issuer` |
@@ -336,6 +515,10 @@ grants as the certificate namespace: the Role on the cert-manager cluster, or
 on the service cluster when `certManagerKubeconfigPath` is unset,
 `configmaps` on the local cluster, and `namespaces` get on that namespace.
 Add them in the deployment overlay alongside the namespace.
+
+Each Role given with `--domain-certificate-reader` needs `get` and `update` on
+that one Role, on the cert-manager cluster. No manifest here grants it: see
+[Set up a reader](#set-up-a-reader).
 
 In each project control plane, and on the local cluster in `single` discovery
 mode, the service needs:
